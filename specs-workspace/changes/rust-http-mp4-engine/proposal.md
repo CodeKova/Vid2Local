@@ -10,7 +10,7 @@ Vid2Local necesita un motor nativo en Rust (`liblanstream.so`) capaz de servir p
 
 ## What Changes
 
-- Crear el crate Rust `rust/` (`liblanstream.so`, perfil release `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "unwind"`, `strip = true`) con `build.rs` que embebe `../web/index.html` o un fallback HTML5/ES5 mínimo con marcador `/*__VID2LOCAL_SESSION_JSON__*/null`.
+- Crear el crate Rust `rust/` (`liblanstream.so`, perfil release `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "unwind"`, `strip = "none"`) con `build.rs` que embebe `../web/index.html` o un fallback HTML5/ES5 mínimo con marcador `/*__VID2LOCAL_SESSION_JSON__*/null`.
 - Implementar puente JNI directo (`7` funciones, sin `cacheDir`, `catch_unwind`, `android_logger::init_once` bajo `cfg(target_os = "android")`, cero bytes de video por JNI).
 - Implementar propiedad SAF (`OwnedFd` + `fstat64` `S_IFREG` `st_size > 0`) y pool reutilizable `pread64` (`12 × 256 KB = 3 MB <= 4 MB` RAM).
 - Implementar servidor Hyper `http1_only(true)` + Axum (RFC 9110: `HEAD`, `200`/`206`/coalescing/`multipart/byteranges`, `416`, `410`, `415`, `ETag`/`If-Range`, semáforo `8` streams → `503`/`ERR_HTTP_MAX_CONNS`, `EPIPE`/`ECONNRESET` → `CLIENT_SEEK_ABORT`, `POST /api/telemetry <= 16 KB` y `CAPABILITY_PROBE`).

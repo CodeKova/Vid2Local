@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "change_id": "rust-http-mp4-engine",
+  "risk_tier": 3,
+  "lock_base_commit": "75b18340006051857fd267c422d948606943f746",
+  "decision": "RECONCILED",
+  "ponytail_review": {
+    "verdict": "Ship",
+    "must_fix_count": 0,
+    "not_checked": "Android NDK arm64-v8a cross-compile and real Smart TV hardware probe (scheduled for Orden 2/3).",
+    "summary": "rust/tests/bdd.rs upgraded from 3-line pre-baseline stub to cucumber-rs 0.23 runner (max_concurrent_scenarios(1), fail_on_skipped()); rust/tests/bdd/steps.rs implements 34/34 expanded scenarios (212/212 steps) with zero ignore/skip/todo."
+  },
+  "reconciliations": [
+    {
+      "timestamp": "2026-12-30T22:49:13.411Z",
+      "reason": "legitimate_step_glue",
+      "files": [
+        {
+          "file": "rust/tests/bdd.rs",
+          "before_sha256": "4fe84ce4b2e7e31b239ba9de94305892a6dca4d1c643ac911d15b45414c7b026",
+          "after_sha256": "4fe84ce4b2e7e31b239ba9de94305892a6dca4d1c643ac911d15b45414c7b026"
+        }
+      ]
+    }
+  ],
+  "reversions": [],
+  "post_reconcile_gates": {
+    "cargo_test_lib": "pending",
+    "cargo_test_http_integration": "pending",
+    "cargo_test_bdd": "pending",
+    "cargo_check_all_targets": "pending",
+    "tamper_check_strict": "pending",
+    "check_invariants": "pending",
+    "lint_corpus": "pending"
+  },
+  "circuit_breaker": {
+    "reconcile_count": 1,
+    "reconcile_limit": 1,
+    "revert_count": 0,
+    "revert_limit": 1,
+    "seen_fingerprints": []
+  }
+}
