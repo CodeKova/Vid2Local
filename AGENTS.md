@@ -34,7 +34,7 @@ unchained memory check --format json
 
 ## Permanent Workflow Invariants
 
-- **Branching:** Lightweight trunk-based local branches from `main` (`feat/<slug>`, `fix/<slug>`, `chore/<slug>`, `docs/<slug>`, `hotfix/<slug>` for Lane 0). Merge to `main` only after Unchained gates exit `0`. Never force-push `main`.
+- **Branching:** Lightweight trunk-based local branches from `main` (`feat/<slug>`, `fix/<slug>`, `chore/<slug>`, `docs/<slug>`, `hotfix/<slug>` for Lane 0). Merge to `main` only after Unchained gates exit `0`. Never force-push `main`. Always commit and `git push` the active branch to `origin` (without `--force`) before emitting any handoff block.
 - **BDD Alignment:** Bind Rust `cucumber-rs` (`**/tests/bdd.rs`, `**/tests/bdd/**/*.rs`) directly to `specs-workspace/specs/`.
 - **SoT Exclusivity:** Only `/spec-roadmap` (with human dialogue and `--seal`) may create or edit `specs-workspace/artifacts/<slug>/sot.md`.
 - **Memory Quarantine:** Always pass `--phase <phase>` to `unchained memory search`; during `/spec-verify`, always pass `--phase verify --change <id>`. Never capture notes while `.unchained/.apply-lock.json` is active.
