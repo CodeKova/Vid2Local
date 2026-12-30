@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "worktree_root_sha256": "a95391c267e35cdc4a8ff2b1b3ed366227bc437479623485ca85ae66102d41c7",
-  "git_head": "c2ab14c0a63086f01c52451160348750a924adac",
+  "git_head": "7e3dd3c89334099e79af91dc8a2c47e09ab98f55",
   "lexical_backend": "node-sqlite-fts5",
   "vector_backend": "disabled",
   "rerank_backend": "disabled",
@@ -167,5 +167,5 @@
     }
   ],
   "total_chunks": 16,
-  "generated_at": "2026-12-30T21:23:29.477Z"
+  "generated_at": "2026-12-30T21:25:53.488Z"
 }
