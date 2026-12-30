@@ -1,0 +1,85 @@
+schema_version: "1.0"
+roadmap_slug: "vid2local-lan-v1"
+decisions:
+  - id: DEC-01
+    question: "¿Qué arquitectura base y puente FFI sostienen el servidor LAN 1080p sin transcodificación en Android?"
+    decision: "Núcleo híbrido Kotlin + Rust (liblanstream.so) vía JNI directo (<10 funciones de control, std::panic::catch_unwind obligatorio, cero bytes de video por JNI) alojado en el proceso aislado :server, conforme a ADR-0001."
+    rationale: "Separa el ciclo de vida Android/One UI del plano de datos sin pausas de GC, evita los bloqueos de MediaMuxer/FragmentedMp4Muxer con B-frames y prescinde de JNA/libjnidispatch.so."
+    alternatives_rejected:
+      - "Kotlin puro con Ktor CIO + MediaMuxer/Media3 FragmentedMp4Muxer (bloqueo KTOR-10037 y falta de soporte out-of-order B-frames)."
+      - "UniFFI con JNA (agrega libjnidispatch.so y generador de código; bindgen JNI directo sigue experimental)."
+      - "C++/NDK con FFmpeg libavformat como implementación primaria (mayor complejidad de build y obligaciones LGPLv2.1)."
+    origin: "sot"
+    scope_increments:
+      - "rust-http-mp4-engine"
+      - "android-server-survival-saf"
+    revisit_trigger: "Pruebas reales con archivos MKV que excedan el subconjunto soportado por matroska-demuxer (habilita evaluar Plan B rsmpeg + libavformat LGPLv2.1)."
+  - id: DEC-02
+    question: "¿Cuál es la frontera negativa AP-002 y qué Non-goals rigen todo el roadmap vid2local-lan-v1?"
+    decision: "Cero transcodificación de video o audio con aborto determinista ERR_*, solo LAN HTTP/1.1 sin HTTPS autofirmado, 1 película y 1 subtítulo por sesión, sin catálogo multi-película ni Chromecast/AirPlay/DLNA, sin MANAGE_EXTERNAL_STORAGE ni Google Play Store, y release_actions: human_only."
+    rationale: "La recodificación degrada batería/térmica en el Galaxy A53, TLS autofirmado falla en Smart TVs legacy y los protocolos propietarios amplían innecesariamente la superficie de fallos."
+    alternatives_rejected:
+      - "Transcodificación de emergencia en el celular para Hi10P, AV1, DTS o PGS."
+      - "Acceso remoto fuera de la LAN o TLS/HTTPS con certificados autofirmados."
+      - "Catálogo multi-película, DLNA/UPnP, Chromecast, AirPlay o distribución en Play Store."
+    origin: "human"
+    scope_increments:
+      - "rust-http-mp4-engine"
+      - "legacy-tv-web-client"
+      - "android-server-survival-saf"
+      - "subtitles-dual-pipeline"
+      - "mkv-virtual-hls-and-fallbacks"
+    revisit_trigger: "Cambio explícito de producto autorizado por CodeKova en un nuevo ciclo /spec-roadmap."
+  - id: DEC-03
+    question: "¿Cómo se cortan los horizontes Active Increment, Next Increment y Future Possibilities?"
+    decision: "Active Increment (now): rust-http-mp4-engine, legacy-tv-web-client y android-server-survival-saf. Next Increment (next): subtitles-dual-pipeline y mkv-virtual-hls-and-fallbacks. Future Possibilities (future): Plan B C++/NDK libavformat vía rsmpeg (LGPLv2.1) y soporte MPEG-TS (.ts/.m2ts) sin Cues + perfiles legacy adicionales."
+    rationale: "Entrega primero el flujo end-to-end MP4 + observabilidad en TV y celular, dejando subtítulos duales y remuxing MKV HLS v3 acotados con Open Questions tipadas en next."
+    alternatives_rejected:
+      - "Incluir subtítulos externos y Virtual VOD HLS v3 dentro del primer corte Active Increment."
+      - "Especificar escenarios .feature o contratos detallados para Plan B libavformat y MPEG-TS sin Cues en future."
+    origin: "human"
+    scope_increments:
+      - "rust-http-mp4-engine"
+      - "legacy-tv-web-client"
+      - "android-server-survival-saf"
+      - "subtitles-dual-pipeline"
+      - "mkv-virtual-hls-and-fallbacks"
+    revisit_trigger: "Finalización de los tres incrementos de Active Increment o cambio explícito de prioridad antes de /spec-propose."
+  - id: DEC-04
+    question: "¿Qué contrato de protocolo HTTP/1.1, lectura SAF y cliente web legacy rige la comunicación con el Smart TV?"
+    decision: "Hyper en http1_only(true) siguiendo RFC 9110 en mismo origen sin CORS ni compresión en /media/*, Cache-Control: no-store en /, versionado /media/<sid>/*, lectura pread64 en chunks de 256 KB sobre OwnedFd SAF (detachFd(), <=4 MB RAM), techo de 8 conexiones concurrentes (503/ERR_HTTP_MAX_CONNS), EPIPE/ECONNRESET como CLIENT_SEEK_ABORT y cliente HTML5/CSS2.1/ES5 autocontenido con CAPABILITY_PROBE y watchdog de 3 s."
+    rationale: "HTTP/1.1 es el único protocolo universal en webOS 1.0–4.x/NetCast/Tizen 2.x; pread64 evita corrupción de offset y límites de sendfile/mmap; ES5 evita errores de sintaxis en Chromium 26–53."
+    alternatives_rejected:
+      - "HTTP/2 o HTTP/3 obligatorios o habilitar gzip/deflate en /media/*."
+      - "lseek+read, mmap() sobre archivos de gigabytes, sendfile(2) o reapertura de /proc/self/fd/N."
+      - "tiny_http o cliente web con ES6+, frameworks externos, fetch() o CSS Grid."
+    origin: "human"
+    scope_increments:
+      - "rust-http-mp4-engine"
+      - "legacy-tv-web-client"
+    revisit_trigger: "Evidencia de telemetría real de navegador TV que exija ajustar cabeceras, timeouts o el techo de 8 conexiones."
+  - id: DEC-05
+    question: "¿Cómo se garantiza la supervivencia del servidor en segundo plano en Samsung Galaxy A53 (Android 13–16 / One UI)?"
+    decision: "LanStreamService en android:process=':server' con ForegroundService tipo connectedDevice, POST_NOTIFICATIONS en ejecución, Service.onTimeout defensivo (ERR_AND_FGS_TIMEOUT), PARTIAL_WAKE_LOCK renovable, WIFI_MODE_FULL_LOW_LATENCY, ConnectivityManager.NetworkCallback IPv4 (bind 0.0.0.0:8080 con reintento 8081–8090), networkSecurityConfig cleartext LAN y auditoría PowerManager.isIgnoringBatteryOptimizations (ERR_AND_BATTERY_RESTRICTED)."
+    rationale: "connectedDevice carece de cuota de 6h/24h (a diferencia de dataSync/mediaProcessing), separa la memoria gráfica UI de la huella del servicio y mitiga políticas agresivas de batería One UI."
+    alternatives_rejected:
+      - "Tipos FGS dataSync, mediaProcessing (cuota 6h/24h en Android 15+) o shortService (~3 min)."
+      - "WIFI_MODE_FULL_HIGH_PERF o WifiManager.getConnectionInfo().getIpAddress() (APIs obsoletas)."
+      - "Ejecutar el servidor HTTP dentro del proceso principal de UI o iniciar desde BOOT_COMPLETED."
+    origin: "human"
+    scope_increments:
+      - "android-server-survival-saf"
+    revisit_trigger: "Actualizaciones de Android 17+ / One UI que restrinjan connectedDevice o evidencien cierre de :server con pantalla apagada."
+  - id: DEC-06
+    question: "¿Cómo se tipan las Open Questions [Requiere prueba en TV real] y qué autorización autónoma tendrá resolve-contract.yaml?"
+    decision: "Política anchored_only tipando OQ-1 a OQ-4 como kind: technical_default con anchor_ref verificable en sot.md (owner: CodeKova), habilitando allow_autopilot: true y allow_autoroadmap: true bajo Risk Tier 3 con approver: CodeKova en el futuro sellado de resolve-contract.yaml."
+    rationale: "Permite avanzar con cascadas deterministas y validación roadmap-resolve --check en verde sin bloquear la automatización, manteniendo explícitas las zonas que requieren verificación empírica en TV real vía telemetría."
+    alternatives_rejected:
+      - "Tipar OQ-1 a OQ-4 como intent_or_outcome bloqueando /spec-autoroadmap con AUTOROADMAP_INTENT_UNRESOLVED."
+      - "Omitir las zonas [Requiere prueba en TV real] asumiendo soporte universal no documentado."
+    origin: "human"
+    scope_increments:
+      - "legacy-tv-web-client"
+      - "subtitles-dual-pipeline"
+      - "mkv-virtual-hls-and-fallbacks"
+    revisit_trigger: "Resultados de telemetría real en Smart TV (CAPABILITY_PROBE, fullscreen overlay, AC-3/E-AC-3, HLS v3) que contradigan los defaults anclados en sot.md."
