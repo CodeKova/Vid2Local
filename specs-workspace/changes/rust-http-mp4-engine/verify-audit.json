@@ -25,13 +25,13 @@
   ],
   "reversions": [],
   "post_reconcile_gates": {
-    "cargo_test_lib": "pending",
-    "cargo_test_http_integration": "pending",
-    "cargo_test_bdd": "pending",
-    "cargo_check_all_targets": "pending",
-    "tamper_check_strict": "pending",
-    "check_invariants": "pending",
-    "lint_corpus": "pending"
+    "cargo_test_lib": "pass",
+    "cargo_test_http_integration": "pass",
+    "cargo_test_bdd": "pass",
+    "cargo_check_all_targets": "pass",
+    "tamper_check_strict": "pass",
+    "check_invariants": "pass",
+    "lint_corpus": "pass"
   },
   "circuit_breaker": {
     "reconcile_count": 1,
