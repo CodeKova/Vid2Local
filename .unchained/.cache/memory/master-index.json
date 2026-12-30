@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "worktree_root_sha256": "a95391c267e35cdc4a8ff2b1b3ed366227bc437479623485ca85ae66102d41c7",
-  "git_head": "a47c1896de3cac85521f2adde1aef722ccf46916",
+  "git_head": "c2135b7c961fe6c232dc09e98fe8ca2360d12f1f",
   "lexical_backend": "node-sqlite-fts5",
   "vector_backend": "disabled",
   "rerank_backend": "disabled",
@@ -108,10 +108,10 @@
         "roadmap:"
       ],
       "chunk_count": 15,
-      "source_tree_sha256": "5dd06a32e6ac54a2f1f72904330aed41679a3550bf7d05cee285e709303d081e",
+      "source_tree_sha256": "e36e5aadf3accef3949ea2f1804788cb8873ceea0b5ee84b2b688bfcebbd0f34",
       "lexical_table": "chunks_fts_tok",
       "vector_namespace": "disabled:roadmap-queue",
-      "updated_at": "2026-12-30T21:46:55.864Z"
+      "updated_at": "2026-12-30T22:04:10.780Z"
     },
     {
       "id": "code-impact",
@@ -167,5 +167,5 @@
     }
   ],
   "total_chunks": 16,
-  "generated_at": "2026-12-30T21:46:55.864Z"
+  "generated_at": "2026-12-30T22:04:10.780Z"
 }

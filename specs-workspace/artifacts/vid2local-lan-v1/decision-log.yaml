@@ -60,7 +60,7 @@ decisions:
     revisit_trigger: "Evidencia de telemetría real de navegador TV que exija ajustar cabeceras, timeouts o el techo de 8 conexiones."
   - id: DEC-05
     question: "¿Cómo se garantiza la supervivencia del servidor en segundo plano en Samsung Galaxy A53 (Android 13–16 / One UI)?"
-    decision: "LanStreamService en android:process=':server' con ForegroundService tipo connectedDevice, POST_NOTIFICATIONS en ejecución, Service.onTimeout defensivo (ERR_AND_FGS_TIMEOUT), PARTIAL_WAKE_LOCK renovable, WIFI_MODE_FULL_LOW_LATENCY, ConnectivityManager.NetworkCallback IPv4 (bind 0.0.0.0:8080 con reintento 8081–8090), networkSecurityConfig cleartext LAN y auditoría PowerManager.isIgnoringBatteryOptimizations (ERR_AND_BATTERY_RESTRICTED)."
+    decision: "LanStreamService en android:process=':server' con ForegroundService tipo connectedDevice, POST_NOTIFICATIONS en ejecución, Service.onTimeout defensivo (ERR_AND_FGS_TIMEOUT), PARTIAL_WAKE_LOCK renovable, WIFI_MODE_FULL_LOW_LATENCY, ConnectivityManager.NetworkCallback IPv4 (bind 0.0.0.0:8080 con reintento 8081–8090), networkSecurityConfig (<base-config cleartextTrafficPermitted='false' /> para tráfico HTTP saliente; servidor HTTP LAN entrante en Rust sin TLS) y auditoría PowerManager.isIgnoringBatteryOptimizations (ERR_AND_BATTERY_RESTRICTED)."
     rationale: "connectedDevice carece de cuota de 6h/24h (a diferencia de dataSync/mediaProcessing), separa la memoria gráfica UI de la huella del servicio y mitiga políticas agresivas de batería One UI."
     alternatives_rejected:
       - "Tipos FGS dataSync, mediaProcessing (cuota 6h/24h en Android 15+) o shortService (~3 min)."
@@ -72,14 +72,43 @@ decisions:
     revisit_trigger: "Actualizaciones de Android 17+ / One UI que restrinjan connectedDevice o evidencien cierre de :server con pantalla apagada."
   - id: DEC-06
     question: "¿Cómo se tipan las Open Questions [Requiere prueba en TV real] y qué autorización autónoma tendrá resolve-contract.yaml?"
-    decision: "Política anchored_only tipando OQ-1 a OQ-4 como kind: technical_default con anchor_ref verificable en sot.md (owner: CodeKova), habilitando allow_autopilot: true y allow_autoroadmap: true bajo Risk Tier 3 con approver: CodeKova en el futuro sellado de resolve-contract.yaml."
+    decision: "Política anchored_only tipando OQ-1 a OQ-4 como kind: technical_default con anchor_ref verificable en sot.md (owner: CodeKova), habilitando allow_autopilot: true y allow_autoroadmap: true bajo Risk Tier 3 con approver: CodeKova en el sellado de resolve-contract.yaml."
     rationale: "Permite avanzar con cascadas deterministas y validación roadmap-resolve --check en verde sin bloquear la automatización, manteniendo explícitas las zonas que requieren verificación empírica en TV real vía telemetría."
     alternatives_rejected:
       - "Tipar OQ-1 a OQ-4 como intent_or_outcome bloqueando /spec-autoroadmap con AUTOROADMAP_INTENT_UNRESOLVED."
       - "Omitir las zonas [Requiere prueba en TV real] asumiendo soporte universal no documentado."
     origin: "human"
     scope_increments:
+      - "rust-http-mp4-engine"
       - "legacy-tv-web-client"
       - "subtitles-dual-pipeline"
       - "mkv-virtual-hls-and-fallbacks"
     revisit_trigger: "Resultados de telemetría real en Smart TV (CAPABILITY_PROBE, fullscreen overlay, AC-3/E-AC-3, HLS v3) que contradigan los defaults anclados en sot.md."
+  - id: DEC-07
+    question: "¿Qué decisiones técnicas subordinadas cierran los tres trade-offs de Fase 3 en Active Increment (1a, 1b, 1c)?"
+    decision: "1a = Opción 1 (inyección server-side window.__VID2LOCAL__ mediante marcador literal /*__VID2LOCAL_SESSION_JSON__*/null en GET / sin endpoint GET /api/session); 1b = Opción 1 (web/index.html embebido en liblanstream.so vía rust/build.rs con HTML5/ES5 mínimo de respaldo mientras Orden 1 compila autónomo); 1c = Opción 1 (AIDL tipado ILanStreamService.aidl sobre ServiceConnection transfiriendo ParcelFileDescriptor)."
+    rationale: "Elimina round-trips XHR y rutas duplicadas en Chromium 26–53, permite compilar y testear rust-http-mp4-engine de forma autónoma sin I/O en runtime ni JNI extra, y garantiza un contrato Binder IPC fuertemente tipado con transferencia nativa de ParcelFileDescriptor."
+    alternatives_rejected:
+      - "1a Opción 2 (HTML estático + XHR GET /api/session en window.onload)."
+      - "1a Opción 3 (híbrido inyección en GET / + GET /api/session)."
+      - "1b Opción 2 (asset Android inyectado vía JNI) y 1b Opción 3 (lectura en runtime desde filesystem)."
+      - "1c Opción 2 (Messenger + Bundle con replyTo) y 1c Opción 3 (ServiceConnection híbrido Messenger + PFD en Bundle)."
+    origin: "human"
+    scope_increments:
+      - "rust-http-mp4-engine"
+      - "legacy-tv-web-client"
+      - "android-server-survival-saf"
+    revisit_trigger: "Evidencia real en /spec-apply o TV físico de fricción al recargar estado sin F5, iteración frecuente de HTML que justifique AssetManager o evolución compleja de firmas AIDL."
+  - id: DEC-08
+    question: "¿Qué fallback primario único sin transcodificación resuelve COMP2-02 / OQ-1 para mkv-virtual-hls-and-fallbacks?"
+    decision: "fmp4_progressive (/media/<sid>/stream.mp4?t=<sec>, Accept-Ranges: none, exponiendo baseTimeOffset al cliente ES5 para seek y sincronización de subtítulos) como fallback primario único sin transcodificar para MKV, descartando cache_mp4 temporal en caché UFS 2.2."
+    rationale: "Evita duplicar archivos de varios gigabytes en almacenamiento UFS 2.2, elimina la necesidad de espacio libre >= max(1.1× size, size + 2 GB), barrido de temporales huérfanos y parámetro cacheDir en nativeInit, manteniendo el inicio inmediato."
+    alternatives_rejected:
+      - "cache_mp4: reempaquetado temporal a MP4 Fast-Start en caché UFS 2.2 (descartado por consumo de disco, limpieza de huérfanos y espera de remux completo)."
+      - "Mantener simultáneamente ambos fallbacks (cache_mp4 y fmp4_progressive) en sot.md."
+    origin: "human"
+    scope_increments:
+      - "mkv-virtual-hls-and-fallbacks"
+      - "legacy-tv-web-client"
+      - "subtitles-dual-pipeline"
+    revisit_trigger: "Pruebas empíricas en Smart TV físico donde fmp4_progressive con Accept-Ranges: none no entregue reproducción o seeking estables tras evaluar virtual_hls_v3 y direct_mkv."

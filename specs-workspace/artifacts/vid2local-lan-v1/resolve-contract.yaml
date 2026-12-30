@@ -1,0 +1,61 @@
+schema_version: "1.0"
+roadmap_slug: vid2local-lan-v1
+lifecycle_status: resolved
+risk_tier: 3
+artifacts:
+  intent_brief:
+    path: specs-workspace/artifacts/vid2local-lan-v1/intent-brief.md
+    sha256: d93642f3908f8faaaf6b16198beaafeb5808e018c2417e9798e6903b01a30439
+  sot:
+    path: specs-workspace/artifacts/vid2local-lan-v1/sot.md
+    sha256: 9f9f2e07e9beef94a9c9234c36d138c112f466766e00239bf81198a43369877e
+  decision_log:
+    path: specs-workspace/artifacts/vid2local-lan-v1/decision-log.yaml
+    sha256: dd0f65539b811796e2e99b4d509169191fd5a7fd6e4bcba768c6e6055afc4c73
+  goldfish_review:
+    path: specs-workspace/artifacts/vid2local-lan-v1/goldfish-review.md
+    sha256: 9b5261300646d40b7e1c85f0191242c800d1540dcc3aa2260637a6513b9e8610
+increments_intent_hashes:
+  rust-http-mp4-engine: 8f57cb556a5af9fb8ac511a20647a06916e2f167283fd1134e468da42532e521
+  legacy-tv-web-client: 5e1d9e7e5f699bd14171d41469d5fd84c160f2ec226acc7517eb024ba4675232
+  android-server-survival-saf: 0492bd7d126986511651dc809b274fe9d4eab6794fc54c86cc2ed567ed3583d5
+  subtitles-dual-pipeline: d8d28344d8b9842a0ec06915d7340713ef9afd83646c1eaf22f622bef1052aff
+  mkv-virtual-hls-and-fallbacks: 7284c44587afefb12a67b9a7907bf0215a4a000ee4294b4e13ac617069f31c7c
+goldfish_audit:
+  isolation_mode: fresh_subagent
+  reviewers_requested:
+    - comprehension
+    - decision_fidelity
+    - codebase_details
+    - design_critic
+  reviewers_completed:
+    - comprehension
+    - decision_fidelity
+    - codebase_details
+    - design_critic
+  reviewers_not_run: []
+  rounds_executed: 2
+  clean_rounds_consecutive: 0
+  convergence_status: human_accepted_at_cap
+  findings:
+    blockers_total: 9
+    blockers_unresolved: 0
+    majors_total: 36
+    majors_unresolved: 0
+    escalations_total: 3
+    escalations_unresolved: 0
+    contested_with_evidence: 1
+    declined_nits: 0
+  report_status_marker: resolved
+human_signoff:
+  approved: true
+  approver: CodeKova
+  approved_at: 2026-12-30T22:04:01.558Z
+  scope_confirmed: true
+  confirmation_mode: interactive_explicit
+  summary_ack: Aprobados DEC-07 (1a/1b/1c O1), DEC-08 (OQ-1 fmp4_progressive O2),
+    FID2-03, cierre Goldfish human_accepted_at_cap y sellado Tier 3.
+autonomous_authorization:
+  allow_autopilot: true
+  allow_autoroadmap: true
+  open_questions_policy: anchored_only
