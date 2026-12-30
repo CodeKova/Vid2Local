@@ -7,7 +7,6 @@ Hoja de ruta formalizada y sellada (`es-AR`, Risk Tier `3`, `DEC-01..DEC-08`). R
 
 ## Active Increment
 
-- `rust-http-mp4-engine` (Orden 1 | Depende de: ninguna | SoT: [artifacts/vid2local-lan-v1/sot.md#L154-L200](artifacts/vid2local-lan-v1/sot.md#L154-L200) `L154-L200`) — Motor nativo `liblanstream.so` (JNI directo `<10` funciones, `catch_unwind`), lector SAF `OwnedFd` + `fstat64` + `pread64` en chunks de 256 KB (`<=4 MB` RAM buffers), servidor HTTP/1.1 estricto RFC 9110 (techo 8 conexiones → `503`/`ERR_HTTP_MAX_CONNS`, `EPIPE`/`ECONNRESET` → `CLIENT_SEEK_ABORT`), frontera sin transcodificación (`ERR_MEDIA_*`), Direct Play MP4 Fast-Start, Virtual Fast-Start MP4 (`shiguredo_mp4`, promoción `stco` → `co64` >4 GB), ring buffer de 500 eventos y harness `cucumber-rs`.
 - `legacy-tv-web-client` (Orden 2 | Depende de: `rust-http-mp4-engine` | SoT: [artifacts/vid2local-lan-v1/sot.md#L202-L255](artifacts/vid2local-lan-v1/sot.md#L202-L255) `L202-L255`) — Cliente web legacy autocontenido en `/` (HTML5 + CSS2.1 + ES5 estricto, mismo origen, `Cache-Control: no-store`, `/media/<sid>/*`), gesto único `play()` + fullscreen en `#player-stage`, control D-Pad/Pointer, `CAPABILITY_PROBE` + `POST /api/telemetry`, watchdog de 3 s (`ERR_TV_BLACK_SCREEN_NO_VIDEO`), captura `MediaError` 1–4 / `window.onerror` y panel diagnóstico `ERR_*` en el TV.
 - `android-server-survival-saf` (Orden 3 | Depende de: `rust-http-mp4-engine`, `legacy-tv-web-client` | SoT: [artifacts/vid2local-lan-v1/sot.md#L257-L294](artifacts/vid2local-lan-v1/sot.md#L257-L294) `L257-L294`) — App Kotlin + Compose Material 3 (`edge-to-edge`), proceso aislado `:server` con `LanStreamService` (`connectedDevice`, `POST_NOTIFICATIONS`, `Service.onTimeout`), `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY`, `ConnectivityManager.NetworkCallback` IPv4 (bind `0.0.0.0:8080` con reintento `8081–8090`), `networkSecurityConfig` (HTTP saliente deshabilitado; servidor LAN entrante en Rust), auditoría batería One UI (`ERR_AND_BATTERY_RESTRICTED`), selector SAF (`*/*` + `takePersistableUriPermission` + `detachFd()`), consola IPC `250–500 ms` y build `cargo-ndk` (`arm64-v8a`).
 
@@ -43,3 +42,8 @@ Hoja de ruta formalizada y sellada (`es-AR`, Risk Tier `3`, `DEC-01..DEC-08`). R
 
 - Salida pragmática Plan B (C++/NDK `libavformat` vía `rsmpeg` bajo LGPLv2.1 con `--disable-encoders --disable-decoders --disable-gpl`) únicamente si pruebas con bibliotecas MKV reales exceden el subconjunto soportado por `matroska-demuxer`.
 - Soporte para contenedores MPEG-TS (`.ts`/`.m2ts`) sin índice Cues y perfiles adicionales de navegadores Smart TV legacy.
+
+## Completed
+
+- [x] `rust-http-mp4-engine` (archived 2026-12-30) — Motor nativo `liblanstream.so` (JNI directo `7` funciones, `catch_unwind`, sin `cacheDir`), pool `pread64` `12×256 KB` (`3 MB`), Hyper `http1_only` RFC 9110 (`HEAD`/`200`/`206`/`multipart`/`416`/`410`/`415`/`503`), `POST /api/telemetry <= 16 KB` + `CAPABILITY_PROBE`, Virtual Fast-Start MP4 (`shiguredo_mp4`, `stco` → `co64`), ring buffer `500` eventos y harness `cucumber-rs` (`34/34` escenarios, `212/212` steps).
+

@@ -1,4 +1,4 @@
-# .unchained/.cache/
+.unchained/.cache/
 rust/target/
 .unchained/.apply-lock.json
 .unchained/.swarm-tmp/
