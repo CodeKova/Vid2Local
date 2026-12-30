@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vid2Local</string>
+    <string name="notification_channel_name">Servidor LAN Vid2Local</string>
+    <string name="notification_channel_description">Mantiene activo el servidor local de streaming para Smart TV.</string>
+    <string name="notification_title">Vid2Local activo</string>
+    <string name="notification_text_waiting">Esperando conexión Wi-Fi LAN…</string>
+    <string name="notification_text_serving">Sirviendo en %1$s</string>
+</resources>

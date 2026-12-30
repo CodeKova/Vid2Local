@@ -2,3 +2,8 @@
 rust/target/
 .unchained/.apply-lock.json
 .unchained/.swarm-tmp/
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/.kotlin/
