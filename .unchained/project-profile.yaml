@@ -1,0 +1,20 @@
+schema_version: "2.0"
+project:
+  name: "project"
+  repo_type: "greenfield"
+  worktree_isolation: true
+  agents:
+    - "antigravity"
+  script_type: "sh"
+
+bdd:
+  mode: "hybrid"
+  gherkin_keywords_language: "en"
+  domain_language: "en"
+  allowed_technical_loanwords: []
+  near_duplicate_step_threshold: 0.85
+  ubiquitous_glossary: []
+
+testing:
+  step_definitions_globs:
+    - "test/steps/**/*.ts"

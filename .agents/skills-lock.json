@@ -1,0 +1,69 @@
+{
+  "lockfileVersion": 2,
+  "skills": {
+    "auto-prompt-engineering": {
+      "sha256": "9093614e2fb66c03aedff5d0d437a185a8464c0694e02c3d093b86d1dd9176b3",
+      "source": ".unchained/skills/auto-prompt-engineering/SKILL.md"
+    },
+    "spec-apply": {
+      "sha256": "15f8e248c05f02b0860ea42b2b0b63016920c251f5126c038673038a1280b2ae",
+      "source": ".unchained/skills/spec-apply/SKILL.md"
+    },
+    "spec-archive": {
+      "sha256": "2a377224f4d90a6c4a474005b00523464318ac2d90e846264c0cc27ffc5f2818",
+      "source": ".unchained/skills/spec-archive/SKILL.md"
+    },
+    "spec-autopilot": {
+      "sha256": "b159d26dd998665047a270e2ff1a6943b8f815259115a8a8fc42698f6e9fbf10",
+      "source": ".unchained/skills/spec-autopilot/SKILL.md"
+    },
+    "spec-autoroadmap": {
+      "sha256": "dca7b505a1f8ed89a4466657fb7d0a0a3d29f024a84c8aa2c050db9a9d54d885",
+      "source": ".unchained/skills/spec-autoroadmap/SKILL.md"
+    },
+    "spec-docs": {
+      "sha256": "3bc34a82758b61f94599011ff62f0e22fda2fdfc452759be8cf82a571543394e",
+      "source": ".unchained/skills/spec-docs/SKILL.md"
+    },
+    "spec-explore": {
+      "sha256": "47e1fdbaca9c16672ff41891a874f44ba7069c6f4e2d3cd12c18466204001e27",
+      "source": ".unchained/skills/spec-explore/SKILL.md"
+    },
+    "spec-hotfix": {
+      "sha256": "ec65bdf01698c6dfefb70a780945389bc6166a8b613d553fb57301fd20d550de",
+      "source": ".unchained/skills/spec-hotfix/SKILL.md"
+    },
+    "spec-interview": {
+      "sha256": "39d2e38ab2e57be05b2efb6a86d2b9f7f5cd5d5c2c54f8246591316be8587d59",
+      "source": ".unchained/skills/spec-interview/SKILL.md"
+    },
+    "spec-laya": {
+      "sha256": "f003c254371bc6257bc8ed4006ad0cf3e49b6f84471b27d03f4ffc6b29623a33",
+      "source": ".unchained/skills/spec-laya/SKILL.md"
+    },
+    "spec-migrate": {
+      "sha256": "b0fcf15c69e1e97dc6f2bf15316ee5f4f4b8a634e4a39af7ea72ce4654997c90",
+      "source": ".unchained/skills/spec-migrate/SKILL.md"
+    },
+    "spec-propose": {
+      "sha256": "7cf7ae16d71df520dd2efa0382873f052d242eff8264a26ab6ed73747b42562f",
+      "source": ".unchained/skills/spec-propose/SKILL.md"
+    },
+    "spec-reconcile": {
+      "sha256": "1b6cdf9e450815e28bb2010100cd1196d8349de85570a501de64290ff7ed20d5",
+      "source": ".unchained/skills/spec-reconcile/SKILL.md"
+    },
+    "spec-roadmap": {
+      "sha256": "23244fbd9c11d5ea4655cb891947c21da4745824c6e3fe3e6d3c29c69c13ed83",
+      "source": ".unchained/skills/spec-roadmap/SKILL.md"
+    },
+    "spec-verify": {
+      "sha256": "559ab4b90bd0b31c5f613ef36c6ca5d47d1117a707b900aec33fe62c32b47bfc",
+      "source": ".unchained/skills/spec-verify/SKILL.md"
+    },
+    "spec-wire": {
+      "sha256": "ee6fb97236aa78d8579338024fcc2b10f9cb4069c60fa90e13e2982624515351",
+      "source": ".unchained/skills/spec-wire/SKILL.md"
+    }
+  }
+}
