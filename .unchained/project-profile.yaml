@@ -1,20 +1,103 @@
 schema_version: "2.0"
 project:
-  name: "project"
+  name: "Vid2Local"
   repo_type: "greenfield"
   worktree_isolation: true
   agents:
     - "antigravity"
   script_type: "sh"
+  user_language: "es-AR"
 
 bdd:
   mode: "hybrid"
   gherkin_keywords_language: "en"
-  domain_language: "en"
-  allowed_technical_loanwords: []
+  domain_language: "es-AR"
+  allowed_technical_loanwords:
+    - "HTTP/1.1"
+    - "Range"
+    - "Direct Play"
+    - "Fast-Start"
+    - "moov"
+    - "mdat"
+    - "HLS"
+    - "MKV"
+    - "MP4"
+    - "MPEG-TS"
+    - "WebVTT"
+    - "SRT"
+    - "ASS"
+    - "SAF"
+    - "JNI"
+    - "ForegroundService"
+    - "WakeLock"
+    - "WifiLock"
+    - "One UI"
+    - "LAN"
+    - "IPv4"
+    - "ES5"
+    - "DOM"
+    - "Overlay"
+    - "D-Pad"
+    - "Smart TV"
+    - "webOS"
+    - "NetCast"
+    - "Tizen"
+    - "Vewd"
+    - "canPlayType"
+    - "MediaError"
+    - "Cues"
+    - "IDR"
+    - "H.264"
+    - "AAC-LC"
+    - "MP3"
+    - "pread64"
+    - "Logcat"
+    - "CAPABILITY_PROBE"
   near_duplicate_step_threshold: 0.85
-  ubiquitous_glossary: []
+  ubiquitous_glossary:
+    - term: "Direct Play"
+      definition: "Entrega directa de MP4 Fast-Start (H.264 8-bit + AAC-LC/MP3) vía pread64 y HTTP 206 Partial Content sin recodificar."
+    - term: "Virtual Fast-Start MP4"
+      definition: "Reescritura en RAM del átomo moov al inicio con parches stco/co64 (promoción automática a 64 bits >4 GB) sin duplicar el archivo en disco."
+    - term: "Virtual VOD HLS v3"
+      definition: "Síntesis en RAM de playlist .m3u8 VOD v3 y segmentos MPEG-TS de 2–4 s alineados a keyframes IDR (<15 MB) desde MKV con tabla Cues sin transcodificar."
+    - term: "Proceso :server"
+      definition: "Proceso Linux aislado (android:process=':server') que aloja LanStreamService (ForegroundService connectedDevice) y liblanstream.so sin contextos GPU/UI."
+    - term: "Descriptor SAF"
+      definition: "FileDescriptor de solo lectura abierto con Storage Access Framework y transferido vía ParcelFileDescriptor.detachFd() a Rust (OwnedFd) sin reabrir rutas."
+    - term: "Overlay DOM ES5"
+      definition: "Capa principal de subtítulos en #sub-overlay alimentada por /media/<sid>/subs.json con búsqueda binaria y temporizador ES5."
+    - term: "Fallback <track> WebVTT"
+      definition: "Modo secundario nativo de subtítulos mediante /media/<sid>/subs.vtt (UTF-8 sin BOM, text/vtt) activable con tecla Amarilla (405) o pantalla completa nativa."
+    - term: "CAPABILITY_PROBE"
+      definition: "Sonda inicial enviada por XMLHttpRequest a POST /api/telemetry con resultados de HTMLMediaElement.canPlayType y APIs disponibles del navegador del TV."
+    - term: "Código ERR_*"
+      definition: "Código diagnóstico determinista y accionable emitido ante fallos de Android, SAF, red LAN, HTTP, compatibilidad multimedia, subtítulos o navegador TV."
+    - term: "Frontera sin Transcodificación"
+      definition: "Regla estricta por la cual flujos físicamente incompatibles (H.264 10-bit Hi10P, AV1 legacy, AAC Main, DTS/TrueHD sin pista alternativa, PGS/VobSub) abortan con ERR_* sin recodificar."
 
 testing:
   step_definitions_globs:
-    - "test/steps/**/*.ts"
+    - "**/tests/bdd/**/*.rs"
+    - "**/tests/bdd.rs"
+
+laya:
+  enabled: false
+  use_calibrated_defaults: true
+
+memory:
+  enabled: true
+  canonical_dir: ".unchained/memory"
+  cache_dir: ".unchained/.cache/memory"
+  default_budget_tokens: 1800
+  max_note_bytes: 16384
+  staleness:
+    age_threshold_days: 90
+    fail_ci_on_orphaned_anchors: false
+  secret_scan:
+    enabled: true
+    mode: "block"
+  vector:
+    enabled: false
+  rerank:
+    enabled: false
