@@ -1,20 +1,49 @@
 # Roadmap
 
-Hoja de ruta inicial sembrada desde el blueprint técnico de Vid2Local (horizonte alto nivel en `es-AR`). Formalizar `specs-workspace/artifacts/<slug>/sot.md`, bloques `intent:`, `Open Questions` tipadas y sellado con `/spec-roadmap` antes de proponer cambios.
+Active Roadmap Artifact: specs-workspace/artifacts/vid2local-lan-v1
+Arquitectura compartida (shared-architecture): [artifacts/vid2local-lan-v1/sot.md#L5-L152](artifacts/vid2local-lan-v1/sot.md#L5-L152) `L5-L152`
+
+Hoja de ruta formalizada y sellada (`es-AR`, Risk Tier `3`, `DEC-01..DEC-08`). Referencia detallada en `specs-workspace/artifacts/vid2local-lan-v1/`; `goldfish-review.md` en `Status: resolved` (`human_accepted_at_cap`) y `resolve-contract.yaml` sellado por `CodeKova` (`open_questions_policy: anchored_only`, `allow_autopilot: true`, `allow_autoroadmap: true`).
 
 ## Active Increment
 
-- Fundación híbrida Kotlin + Rust (`liblanstream.so` vía JNI directo, proceso aislado `:server`, servidor HTTP/1.1 estricto RFC 9110 con `pread64` en chunks de 256 KB y techo de 8 conexiones concurrentes) más reproducción Direct Play MP4 Fast-Start y Virtual Fast-Start MP4 (`shiguredo_mp4` con promoción automática `stco` → `co64`).
-- Supervivencia Android 13–16 / Samsung One UI (`ForegroundService` tipo `connectedDevice`, `POST_NOTIFICATIONS`, `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY`, `ConnectivityManager` IPv4 y auditoría de batería One UI) junto con selección persistente vía SAF (`ACTION_OPEN_DOCUMENT` + `detachFd()`).
-- Cliente web legacy autocontenido en `/` (HTML5 + CSS2.1 + ES5 estricto, control D-Pad/Pointer, `CAPABILITY_PROBE`, telemetría `POST /api/telemetry`, watchdog de pantalla negra de 3 s y panel diagnóstico `ERR_*` en TV y celular).
+- `legacy-tv-web-client` (Orden 2 | Depende de: `rust-http-mp4-engine` | SoT: [artifacts/vid2local-lan-v1/sot.md#L202-L255](artifacts/vid2local-lan-v1/sot.md#L202-L255) `L202-L255`) — Cliente web legacy autocontenido en `/` (HTML5 + CSS2.1 + ES5 estricto, mismo origen, `Cache-Control: no-store`, `/media/<sid>/*`), gesto único `play()` + fullscreen en `#player-stage`, control D-Pad/Pointer, `CAPABILITY_PROBE` + `POST /api/telemetry`, watchdog de 3 s (`ERR_TV_BLACK_SCREEN_NO_VIDEO`), captura `MediaError` 1–4 / `window.onerror` y panel diagnóstico `ERR_*` en el TV.
+- `android-server-survival-saf` (Orden 3 | Depende de: `rust-http-mp4-engine`, `legacy-tv-web-client` | SoT: [artifacts/vid2local-lan-v1/sot.md#L257-L294](artifacts/vid2local-lan-v1/sot.md#L257-L294) `L257-L294`) — App Kotlin + Compose Material 3 (`edge-to-edge`), proceso aislado `:server` con `LanStreamService` (`connectedDevice`, `POST_NOTIFICATIONS`, `Service.onTimeout`), `PARTIAL_WAKE_LOCK`, `WIFI_MODE_FULL_LOW_LATENCY`, `ConnectivityManager.NetworkCallback` IPv4 (bind `0.0.0.0:8080` con reintento `8081–8090`), `networkSecurityConfig` (HTTP saliente deshabilitado; servidor LAN entrante en Rust), auditoría batería One UI (`ERR_AND_BATTERY_RESTRICTED`), selector SAF (`*/*` + `takePersistableUriPermission` + `detachFd()`), consola IPC `250–500 ms` y build `cargo-ndk` (`arm64-v8a`).
 
 ## Next Increment
 
-- Normalización dual de subtítulos externos (`SRT`/`ASS`/`SSA`/`WebVTT`/`MicroDVD` con `chardetng`/`encoding_rs` → UTF-8 sin BOM → Overlay DOM ES5 + fallback `<track>` WebVTT; extracción de subtítulos embebidos MP4 `tx3g` y MKV).
-- Remuxing virtual al vuelo para MKV compatibles (Virtual VOD HLS v3 `.m3u8` + segmentos MPEG-TS de 2–4 s alineados a keyframes IDR `<15 MB` con `matroska-demuxer` + muxer MPEG-TS propio) y fallbacks sin transcodificación (fMP4 progresivo `?t=` o reempaquetado temporal a MP4 Fast-Start en caché UFS 2.2).
-- Validación empírica en TV real de las zonas `[Requiere prueba en TV real]` (reproducción directa de MKV, HLS nativo en navegador webOS/NetCast, passthrough AC-3/E-AC-3 y superposición DOM sobre `<video>` en pantalla completa).
+- `subtitles-dual-pipeline` (Orden 1 | Depende de: `legacy-tv-web-client`, `android-server-survival-saf` | SoT: [artifacts/vid2local-lan-v1/sot.md#L296-L326](artifacts/vid2local-lan-v1/sot.md#L296-L326) `L296-L326`) — Normalización de subtítulos externos (`SRT`/`ASS`/`SSA`/`WebVTT`/`MicroDVD` con BOM + `chardetng`/`encoding_rs` → UTF-8 sin BOM → `/subs.json` + `/subs.vtt`), Overlay DOM ES5 (`#sub-overlay`, búsqueda binaria, tamaño y desfase `±0.5 s`) + fallback `<track>` WebVTT (Amarilla `405` y conmutación `ERR_SUB_TRACK_IGNORED_BY_TV`), extracción de embebidos MP4 `tx3g` (MKV texto vía `matroska-demuxer` en Orden 2) y rechazo PGS/VobSub (`ERR_SUB_IMAGE_FORMAT_UNSUPPORTED`).
+- `mkv-virtual-hls-and-fallbacks` (Orden 2 | Depende de: `rust-http-mp4-engine`, `legacy-tv-web-client`, `android-server-survival-saf`, `subtitles-dual-pipeline` | SoT: [artifacts/vid2local-lan-v1/sot.md#L328-L359](artifacts/vid2local-lan-v1/sot.md#L328-L359) `L328-L359`) — Virtual VOD HLS v3 (`.m3u8` + segmentos MPEG-TS de 188 bytes objetivo `2–4 s` alineados a IDR `<15 MB` con `matroska-demuxer` + muxer propio AVCC→Annex-B, DTS y ADTS), fallback primario único sin transcodificación **`fmp4_progressive`** (`/media/<sid>/stream.mp4?t=<sec>`, `Accept-Ranges: none`, `baseTimeOffset`, `DEC-08`) y validación empírica vía telemetría en TV real.
+
+### Open Questions
+
+- **OQ-1 (MKV directo vs Virtual VOD HLS v3 `.m3u8` vs fallback `fmp4_progressive` `?t=`):** Validar en Smart TV real (`[Requiere prueba en TV real]`) qué vía entrega inicio y seeking estables según `CAPABILITY_PROBE` y pruebas de reproducción (fallback primario único fijado en `fmp4_progressive` por `DEC-08`).
+  - `kind`: `technical_default`
+  - `owner`: `CodeKova`
+  - `trigger`: `mkv-virtual-hls-and-fallbacks` (prueba empírica en TV real vía `CAPABILITY_PROBE`)
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#mkv-virtual-hls-and-fallbacks`
+- **OQ-2 (Passthrough AC-3/E-AC-3 en navegador TV real):** Confirmar si el navegador del TV objetivo decodifica AC-3/E-AC-3 (`[Requiere prueba en TV real]`) sin quedar mudo.
+  - `kind`: `technical_default`
+  - `owner`: `CodeKova`
+  - `trigger`: `rust-http-mp4-engine` y `mkv-virtual-hls-and-fallbacks` (validación `canPlay.ac3` / `canPlay.eac3` en TV real)
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#shared-architecture`
+- **OQ-3 (Visibilidad de `#sub-overlay` DOM sobre `<video>` en fullscreen y soporte `<track>`):** Verificar si el plano hardware de video oculta `#sub-overlay` en pantalla completa (`[Requiere prueba en TV real]`).
+  - `kind`: `technical_default`
+  - `owner`: `CodeKova`
+  - `trigger`: `subtitles-dual-pipeline` (prueba fullscreen en TV real)
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#subtitles-dual-pipeline`
+- **OQ-4 (Techo real 60p/bitrate en NetCast y tecla Return de otros fabricantes):** Medir límites reales de reproducción FHD y códigos de retorno del control remoto (`[Requiere prueba en TV real]`).
+  - `kind`: `technical_default`
+  - `owner`: `CodeKova`
+  - `trigger`: `legacy-tv-web-client` (prueba de control remoto y bitrate en TV real)
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#legacy-tv-web-client`
 
 ## Future Possibilities
 
-- Salida pragmática Plan B (C++/NDK `libavformat` vía `rsmpeg` bajo LGPLv2.1 sin codificadores ni decodificadores) únicamente si pruebas con bibliotecas MKV reales exceden el subconjunto soportado por `matroska-demuxer`.
+- Salida pragmática Plan B (C++/NDK `libavformat` vía `rsmpeg` bajo LGPLv2.1 con `--disable-encoders --disable-decoders --disable-gpl`) únicamente si pruebas con bibliotecas MKV reales exceden el subconjunto soportado por `matroska-demuxer`.
 - Soporte para contenedores MPEG-TS (`.ts`/`.m2ts`) sin índice Cues y perfiles adicionales de navegadores Smart TV legacy.
+
+## Completed
+
+- [x] `rust-http-mp4-engine` (archived 2026-12-30) — Motor nativo `liblanstream.so` (JNI directo `7` funciones, `catch_unwind`, sin `cacheDir`), pool `pread64` `12×256 KB` (`3 MB`), Hyper `http1_only` RFC 9110 (`HEAD`/`200`/`206`/`multipart`/`416`/`410`/`415`/`503`), `POST /api/telemetry <= 16 KB` + `CAPABILITY_PROBE`, Virtual Fast-Start MP4 (`shiguredo_mp4`, `stco` → `co64`), ring buffer `500` eventos y harness `cucumber-rs` (`34/34` escenarios, `212/212` steps).
+
