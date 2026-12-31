@@ -340,12 +340,17 @@ class LanStreamService : Service() {
 
         ensureNotificationChannel()
         registerDismissReceiver()
-        startForegroundCompat()
         startMaintenanceLoop()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundCompat()
+        runCatching { startForegroundCompat() }.onFailure { ex ->
+            bridge.recordAndroidEvent(
+                LanStreamConstants.ERR_INTERNAL,
+                "ERROR",
+                "Failed to promote LanStreamService to foreground: ${ex.message}"
+            )
+        }
         return START_NOT_STICKY
     }
 
@@ -383,6 +388,15 @@ class LanStreamService : Service() {
     }
 
     private fun buildOngoingNotification(): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            REQUEST_CODE_OPEN_APP,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val dismissIntent = Intent(ACTION_NOTIFICATION_DISMISSED).setPackage(packageName)
         val deletePendingIntent = PendingIntent.getBroadcast(
             this,
@@ -400,6 +414,7 @@ class LanStreamService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
             .setContentTitle(getString(R.string.notification_title))
             .setContentText(contentText)
+            .setContentIntent(contentPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setDeleteIntent(deletePendingIntent)
@@ -475,5 +490,6 @@ class LanStreamService : Service() {
         const val ACTION_NOTIFICATION_DISMISSED: String =
             "com.codekova.vid2local.ACTION_NOTIFICATION_DISMISSED"
         private const val REQUEST_CODE_DISMISS: Int = 101
+        private const val REQUEST_CODE_OPEN_APP: Int = 102
     }
 }
