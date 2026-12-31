@@ -1,6 +1,6 @@
 schema_version: "1.0"
 roadmap_slug: vid2local-lan-v1
-lifecycle_status: resolved
+lifecycle_status: implemented
 risk_tier: 3
 artifacts:
   intent_brief:
@@ -59,3 +59,12 @@ autonomous_authorization:
   allow_autopilot: true
   allow_autoroadmap: true
   open_questions_policy: anchored_only
+closure:
+  completed_at: 2026-12-31T00:57:43.868Z
+  completed_increments:
+    - rust-http-mp4-engine
+    - legacy-tv-web-client
+    - android-server-survival-saf
+    - subtitles-dual-pipeline
+    - mkv-virtual-hls-and-fallbacks
+  final_commit: caafff16e0128e3469c730d06aae0b86e2263812

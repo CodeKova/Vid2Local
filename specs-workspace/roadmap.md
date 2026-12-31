@@ -1,9 +1,9 @@
 # Roadmap
 
 Active Roadmap Artifact: specs-workspace/artifacts/vid2local-lan-v1
-Arquitectura compartida (shared-architecture): [artifacts/vid2local-lan-v1/sot.md#L5-L152](artifacts/vid2local-lan-v1/sot.md#L5-L152) `L5-L152`
+Arquitectura compartida (shared-architecture): [artifacts/vid2local-lan-v1_implemented/sot.md#L5-L152](artifacts/vid2local-lan-v1_implemented/sot.md#L5-L152) `L5-L152`
 
-Hoja de ruta formalizada y sellada (`es-AR`, Risk Tier `3`, `DEC-01..DEC-08`). Referencia detallada en `specs-workspace/artifacts/vid2local-lan-v1/`; `goldfish-review.md` en `Status: resolved` (`human_accepted_at_cap`) y `resolve-contract.yaml` sellado por `CodeKova` (`open_questions_policy: anchored_only`, `allow_autopilot: true`, `allow_autoroadmap: true`).
+Hoja de ruta formalizada y sellada (`es-AR`, Risk Tier `3`, `DEC-01..DEC-08`). Referencia detallada en `specs-workspace/artifacts/vid2local-lan-v1_implemented/`; `goldfish-review.md` en `Status: resolved` (`human_accepted_at_cap`) y `resolve-contract.yaml` sellado por `CodeKova` (`open_questions_policy: anchored_only`, `allow_autopilot: true`, `allow_autoroadmap: true`).
 
 ## Active Increment
 
@@ -18,25 +18,25 @@ Hoja de ruta formalizada y sellada (`es-AR`, Risk Tier `3`, `DEC-01..DEC-08`). R
   - `kind`: `technical_default`
   - `owner`: `CodeKova`
   - `trigger`: `mkv-virtual-hls-and-fallbacks` (prueba empírica en TV real vía `CAPABILITY_PROBE`)
-  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#mkv-virtual-hls-and-fallbacks`
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1_implemented/sot.md#mkv-virtual-hls-and-fallbacks`
   - `resolved`: `2026-12-30` (`anchored_only` en `/spec-interview` de `mkv-virtual-hls-and-fallbacks`) — Se adopta la cascada determinista: (1) `virtual_hls_v3` si `canPlay.hls_native` es no vacío y el MKV posee `Cues`; (2) `direct_mkv` si el navegador rechaza `.m3u8` o falta `Cues` (`ERR_MEDIA_MKV_NO_CUES`) y `canPlay.mkv` es no vacío; (3) fallback primario único `fmp4_progressive` (`/media/<sid>/stream.mp4?t=<sec>`, `Accept-Ranges: none`, `baseTimeOffset` en ES5, sin `cache_mp4` según `DEC-08`). La prueba empírica física en Smart TV real sigue sujeta al `revisit_trigger` de `DEC-06`/`DEC-08`.
 - **OQ-2 (Passthrough AC-3/E-AC-3 en navegador TV real):** Confirmar si el navegador del TV objetivo decodifica AC-3/E-AC-3 (`[Requiere prueba en TV real]`) sin quedar mudo.
   - `kind`: `technical_default`
   - `owner`: `CodeKova`
   - `trigger`: `rust-http-mp4-engine` y `mkv-virtual-hls-and-fallbacks` (validación `canPlay.ac3` / `canPlay.eac3` en TV real)
-  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#shared-architecture`
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1_implemented/sot.md#shared-architecture`
   - `resolved`: `2026-12-30` (`anchored_only` en `/spec-interview` de `mkv-virtual-hls-and-fallbacks`) — En remux HLS v3 y MKV multipista se prioriza siempre pista compatible (`AAC-LC > MP3 > AC-3/E-AC-3` validado por `CAPABILITY_PROBE`); si AC-3/E-AC-3 es la única pista, la sesión entra en `LoadedProvisional` (`WARN_PENDING_CAPABILITY_PROBE`) y rechaza con `ERR_MEDIA_AUDIO_CODEC_UNSUPPORTED` (`415`) cuando `canPlay.ac3`/`canPlay.eac3` retorna `""`. La prueba empírica física en Smart TV real sigue sujeta al `revisit_trigger` de `DEC-06`.
 - **OQ-3 (Visibilidad de `#sub-overlay` DOM sobre `<video>` en fullscreen y soporte `<track>`):** Verificar si el plano hardware de video oculta `#sub-overlay` en pantalla completa (`[Requiere prueba en TV real]`).
   - `kind`: `technical_default`
   - `owner`: `CodeKova`
   - `trigger`: `subtitles-dual-pipeline` (prueba fullscreen en TV real)
-  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#subtitles-dual-pipeline`
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1_implemented/sot.md#subtitles-dual-pipeline`
   - `resolved`: `2026-12-30` (`anchored_only` en `/spec-interview` de `subtitles-dual-pipeline`) — Se adopta `#sub-overlay` DOM ES5 como modo principal (incluido fullscreen sobre `#player-stage`), conmutación manual a `<track>` WebVTT vía tecla Amarilla (`405`) o ante fullscreen nativo exclusivo de `<video>` (ocultando `#sub-overlay` para evitar duplicados), y reversión automática a `#sub-overlay` emitiendo `ERR_SUB_TRACK_IGNORED_BY_TV` si `textTracks` no está disponible, falla `mode = 'showing'` o el usuario revierte manualmente. La verificación física en Smart TV real queda sujeta al `revisit_trigger` de `DEC-06`.
 - **OQ-4 (Techo real 60p/bitrate en NetCast y tecla Return de otros fabricantes):** Medir límites reales de reproducción FHD y códigos de retorno del control remoto (`[Requiere prueba en TV real]`).
   - `kind`: `technical_default`
   - `owner`: `CodeKova`
   - `trigger`: `legacy-tv-web-client` (prueba de control remoto y bitrate en TV real)
-  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1/sot.md#legacy-tv-web-client`
+  - `anchor_ref`: `specs-workspace/artifacts/vid2local-lan-v1_implemented/sot.md#legacy-tv-web-client`
 
 ## Future Possibilities
 
