@@ -1357,6 +1357,16 @@ use std::io::{Read, Write};
         assert!(resp.warnings.iter().any(|x| x.code == code));
     }
 
+    #[then(expr = r#"no registra la advertencia {string}"#)]
+    fn no_registra_advertencia(w: &mut LanStreamWorld, code: String) {
+        let resp = w.last_load.as_ref().expect("last_load");
+        assert!(
+            !resp.warnings.iter().any(|x| x.code == code),
+            "unexpected warning {code}: {:?}",
+            resp.warnings
+        );
+    }
+
     #[when(expr = r#"se intenta cargar un MP4 con defecto {string}"#)]
     fn cargar_mp4_con_defecto(w: &mut LanStreamWorld, defecto: String) {
         let ftyp = make_ftyp();
