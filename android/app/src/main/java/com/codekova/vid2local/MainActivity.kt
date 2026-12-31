@@ -156,107 +156,135 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        runCatching { enableEdgeToEdge() }
 
-        safHelper = SafDocumentHelper(
-            resolver = AndroidSafResolver(this),
-            onWarning = { warning ->
-                runOnUiThread {
-                    uiState = uiState.copy(
-                        warnings = (uiState.warnings + warning).takeLast(12)
-                    )
+        CrashReporter.readLastCrash(this)?.let { previousCrash ->
+            setContentView(
+                CrashReporter.buildFallbackView(this, previousCrash) {
+                    recreate()
                 }
-            }
-        )
-
-        batteryAuditor = BatteryOptimizationAuditor.forAndroid(this) { code, level, detail ->
-            emitAndroidEvent(code, level, detail)
+            )
+            return
         }
 
-        pollerScheduler = ExecutorPollerScheduler()
-        telemetryPoller = TelemetryPoller(
-            requestedIntervalMs = LanStreamConstants.POLL_INTERVAL_DEFAULT_MS,
-            fetchSnapshotJson = { sinceSeq ->
-                runCatching { boundService?.pollTelemetrySnapshot(sinceSeq) }.getOrNull().orEmpty()
-            },
-            onSnapshot = { snapshot, nextSinceSeq ->
-                val activeUrl = runCatching { boundService?.activeLanUrl }.getOrNull()
-                runOnUiThread {
-                    val mergedEvents = if (snapshot.events.isNotEmpty()) {
-                        (uiState.events + snapshot.events)
-                            .distinctBy { it.seq }
-                            .takeLast(40)
-                    } else {
-                        uiState.events
+        try {
+            runCatching { enableEdgeToEdge() }
+
+            safHelper = SafDocumentHelper(
+                resolver = AndroidSafResolver(this),
+                onWarning = { warning ->
+                    runOnUiThread {
+                        uiState = uiState.copy(
+                            warnings = (uiState.warnings + warning).takeLast(12)
+                        )
                     }
-                    uiState = uiState.copy(
-                        sessionState = snapshot.sessionState,
-                        activeMediaConns = snapshot.activeMediaConns,
-                        droppedCount = snapshot.droppedCount,
-                        lastSeq = nextSinceSeq,
-                        events = mergedEvents,
-                        activeLanUrl = activeUrl?.takeIf { it.isNotBlank() } ?: uiState.activeLanUrl
-                    )
                 }
-            },
-            scheduler = pollerScheduler
-        )
+            )
 
-        val notificationGranted = hasNotificationPermission()
-        uiState = uiState.copy(notificationPermissionGranted = notificationGranted)
+            batteryAuditor = BatteryOptimizationAuditor.forAndroid(this) { code, level, detail ->
+                emitAndroidEvent(code, level, detail)
+            }
 
-        setContent {
-            MaterialTheme {
-                Vid2LocalScreen(
-                    state = uiState,
-                    onStartServer = { startLanServer() },
-                    onStopServer = { stopLanServer() },
-                    onPickVideo = { openDocumentLauncher.launch(SafDocumentHelper.createOpenDocumentIntent()) },
-                    onPickSubtitle = { openSubtitleLauncher.launch(SafDocumentHelper.createOpenDocumentIntent()) },
-                    onClearSubtitle = { clearSelectedSubtitle() },
-                    onCopyUrl = { url -> copyToClipboard(url) },
-                    onOpenBatterySettings = { launchBatteryOptimizationSettings() },
-                    onRequestNotificationPermission = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            runCatching {
-                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            pollerScheduler = ExecutorPollerScheduler()
+            telemetryPoller = TelemetryPoller(
+                requestedIntervalMs = LanStreamConstants.POLL_INTERVAL_DEFAULT_MS,
+                fetchSnapshotJson = { sinceSeq ->
+                    runCatching { boundService?.pollTelemetrySnapshot(sinceSeq) }.getOrNull().orEmpty()
+                },
+                onSnapshot = { snapshot, nextSinceSeq ->
+                    val activeUrl = runCatching { boundService?.activeLanUrl }.getOrNull()
+                    runOnUiThread {
+                        val mergedEvents = if (snapshot.events.isNotEmpty()) {
+                            (uiState.events + snapshot.events)
+                                .distinctBy { it.seq }
+                                .takeLast(40)
+                        } else {
+                            uiState.events
+                        }
+                        uiState = uiState.copy(
+                            sessionState = snapshot.sessionState,
+                            activeMediaConns = snapshot.activeMediaConns,
+                            droppedCount = snapshot.droppedCount,
+                            lastSeq = nextSinceSeq,
+                            events = mergedEvents,
+                            activeLanUrl = activeUrl?.takeIf { it.isNotBlank() } ?: uiState.activeLanUrl
+                        )
+                    }
+                },
+                scheduler = pollerScheduler
+            )
+
+            val notificationGranted = hasNotificationPermission()
+            uiState = uiState.copy(notificationPermissionGranted = notificationGranted)
+
+            setContent {
+                MaterialTheme {
+                    Vid2LocalScreen(
+                        state = uiState,
+                        onStartServer = { startLanServer() },
+                        onStopServer = { stopLanServer() },
+                        onPickVideo = { openDocumentLauncher.launch(SafDocumentHelper.createOpenDocumentIntent()) },
+                        onPickSubtitle = { openSubtitleLauncher.launch(SafDocumentHelper.createOpenDocumentIntent()) },
+                        onClearSubtitle = { clearSelectedSubtitle() },
+                        onCopyUrl = { url -> copyToClipboard(url) },
+                        onOpenBatterySettings = { launchBatteryOptimizationSettings() },
+                        onRequestNotificationPermission = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                runCatching {
+                                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                }
                             }
                         }
-                    }
-                )
-            }
-        }
-
-        window.decorView.post {
-            runCatching { bindLanStreamService() }.onFailure { ex ->
-                uiState = uiState.copy(
-                    lastErrorCode = LanStreamConstants.ERR_INTERNAL,
-                    lastErrorMessage = ex.message ?: "No se pudo enlazar el servicio :server."
-                )
-            }
-            if (!notificationGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                runCatching {
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    )
                 }
             }
+
+            window.decorView.post {
+                runCatching { bindLanStreamService() }.onFailure { ex ->
+                    uiState = uiState.copy(
+                        lastErrorCode = LanStreamConstants.ERR_INTERNAL,
+                        lastErrorMessage = ex.message ?: "No se pudo enlazar el servicio :server."
+                    )
+                }
+                if (!notificationGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    runCatching {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            CrashReporter.saveCrash(this, "MainActivity.onCreate", t)
+            val report = CrashReporter.readLastCrash(this) ?: t.stackTraceToString()
+            setContentView(
+                CrashReporter.buildFallbackView(this, report) {
+                    recreate()
+                }
+            )
         }
     }
 
     override fun onStart() {
         super.onStart()
-        telemetryPoller.start()
+        if (::telemetryPoller.isInitialized) {
+            telemetryPoller.start()
+        }
         runCatching { boundService?.onUiForeground() }
         refreshBatteryOptimizationStatus()
     }
 
     override fun onStop() {
-        telemetryPoller.stop()
+        if (::telemetryPoller.isInitialized) {
+            telemetryPoller.stop()
+        }
         super.onStop()
     }
 
     override fun onDestroy() {
-        telemetryPoller.stop()
-        pollerScheduler.shutdown()
+        if (::telemetryPoller.isInitialized) {
+            telemetryPoller.stop()
+        }
+        if (::pollerScheduler.isInitialized) {
+            pollerScheduler.shutdown()
+        }
         if (serviceBound) {
             runCatching { unbindService(serviceConnection) }
             serviceBound = false
