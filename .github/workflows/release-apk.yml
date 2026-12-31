@@ -1,0 +1,82 @@
+name: Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag del release en GitHub (ej. 0.1.0)"
+        required: true
+        default: "0.1.0"
+      rebuild_native:
+        description: "Recompilar liblanstream.so (arm64-v8a) antes del APK"
+        required: false
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle 8.8
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.8"
+
+      - name: Setup Rust (solo si rebuild_native)
+        if: ${{ github.event_name == 'push' || inputs.rebuild_native }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Recompilar liblanstream.so (arm64-v8a)
+        if: ${{ github.event_name == 'push' || inputs.rebuild_native }}
+        run: bash android/scripts/build_native_arm64.sh
+
+      - name: Construir APK debug (sideload)
+        run: gradle -p android assembleDebug --no-daemon
+
+      - name: Preparar asset y checksum SHA-256
+        id: asset
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          APK_NAME="vid2local-${TAG}-arm64-v8a-debug.apk"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "${APK_NAME}"
+          sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "apk_name=${APK_NAME}" >> "${GITHUB_OUTPUT}"
+          ls -lh "${APK_NAME}" "${APK_NAME}.sha256"
+          cat "${APK_NAME}.sha256"
+
+      - name: Subir APK al release en GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.asset.outputs.tag }}
+          APK_NAME: ${{ steps.asset.outputs.apk_name }}
+        run: |
+          if ! gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --target "${GITHUB_SHA}" --title "Vid2Local ${TAG}" --generate-notes
+          fi
+          gh release upload "${TAG}" "${APK_NAME}" "${APK_NAME}.sha256" --clobber
+          gh release view "${TAG}" --json tagName,url,assets
