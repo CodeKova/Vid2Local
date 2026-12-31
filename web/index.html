@@ -513,6 +513,14 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       var subNativeFullscreen = false;
       var subTrackEl = null;
 
+      var lastCanPlay = null;
+      var activePlaybackMode = null;
+      var triedModesBySession = {};
+      var seekHeadXhr = null;
+      var seekHeadSeq = 0;
+      var NO_CUES_SEEK_MSG = "Seek no disponible: este MKV no tiene tabla Cues. Reproduccion lineal desde 00:00.";
+      var CASCADE_ORDER = ["virtual_hls_v3", "direct_mkv", "fmp4_progressive"];
+
       function clipStr(val, maxLen) {
         var s = (val === null || val === undefined) ? "" : String(val);
         if (s.length > maxLen) {
@@ -596,7 +604,130 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         if (!currentSession) {
           return false;
         }
-        return !!(currentSession.active && currentSession.video_url && !currentSession.error);
+        return !!(
+          currentSession.active &&
+          !currentSession.error &&
+          (currentSession.video_url || currentSession.hls_url || currentSession.mkv_url || currentSession.fmp4_url)
+        );
+      }
+
+      function hasMkvCascadeUrls(session) {
+        if (!session) {
+          return false;
+        }
+        return !!(session.hls_url || session.mkv_url || session.fmp4_url);
+      }
+
+      function getTriedModesMap(sid) {
+        var key = sid ? String(sid) : "__anon__";
+        if (!triedModesBySession[key]) {
+          triedModesBySession[key] = {};
+        }
+        return triedModesBySession[key];
+      }
+
+      function markModeTried(sid, mode) {
+        if (!mode) {
+          return;
+        }
+        var map = getTriedModesMap(sid);
+        map[mode] = true;
+      }
+
+      function isModeTried(sid, mode) {
+        var map = getTriedModesMap(sid);
+        return !!map[mode];
+      }
+
+      function getSessionModeUrl(session, mode) {
+        if (!session) {
+          return null;
+        }
+        if (mode === "virtual_hls_v3") {
+          return session.hls_url || null;
+        }
+        if (mode === "direct_mkv") {
+          return session.mkv_url || null;
+        }
+        if (mode === "fmp4_progressive") {
+          return session.fmp4_url || null;
+        }
+        return session.video_url || null;
+      }
+
+      function isModeAvailable(session, mode, canPlayObj) {
+        if (!session) {
+          return false;
+        }
+        if (mode === "virtual_hls_v3") {
+          return !!(session.hls_url && session.has_cues !== false && canPlayObj && canPlayObj.hls_native);
+        }
+        if (mode === "direct_mkv") {
+          return !!(session.mkv_url && canPlayObj && canPlayObj.mkv);
+        }
+        if (mode === "fmp4_progressive") {
+          return !!session.fmp4_url;
+        }
+        return false;
+      }
+
+      function selectInitialCascadeMode(session) {
+        if (!hasMkvCascadeUrls(session)) {
+          return null;
+        }
+        var i;
+        for (i = 0; i < CASCADE_ORDER.length; i = i + 1) {
+          if (isModeAvailable(session, CASCADE_ORDER[i], lastCanPlay)) {
+            return CASCADE_ORDER[i];
+          }
+        }
+        return null;
+      }
+
+      function findNextCascadeMode(session) {
+        if (!hasMkvCascadeUrls(session)) {
+          return null;
+        }
+        var sid = session.session_id || null;
+        var curIdx = -1;
+        var i;
+        for (i = 0; i < CASCADE_ORDER.length; i = i + 1) {
+          if (CASCADE_ORDER[i] === activePlaybackMode) {
+            curIdx = i;
+            break;
+          }
+        }
+        for (i = curIdx + 1; i < CASCADE_ORDER.length; i = i + 1) {
+          var candidate = CASCADE_ORDER[i];
+          if (!isModeTried(sid, candidate) && isModeAvailable(session, candidate, lastCanPlay)) {
+            return candidate;
+          }
+        }
+        return null;
+      }
+
+      function isProgressiveNoCues() {
+        return !!(activePlaybackMode === "fmp4_progressive" && currentSession && currentSession.has_cues === false);
+      }
+
+      function updateSeekControlsState() {
+        var disableSeek = isProgressiveNoCues();
+        if (btnRw) {
+          btnRw.disabled = disableSeek;
+        }
+        if (btnFf) {
+          btnFf.disabled = disableSeek;
+        }
+      }
+
+      function abortPendingSeekHead() {
+        seekHeadSeq = seekHeadSeq + 1;
+        if (seekHeadXhr) {
+          try {
+            seekHeadXhr.abort();
+          } catch (eAbortSeek) {}
+          seekHeadXhr = null;
+        }
       }
 
       function serializeBounded(payload) {
@@ -750,9 +881,22 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         return mm + ":" + ss;
       }
 
-      function updateProgressUI() {
-        var cur = (video && typeof video.currentTime === "number") ? video.currentTime : 0;
+      function getEffectiveDurationSec() {
         var dur = (video && typeof video.duration === "number") ? video.duration : 0;
+        if (isFinite(dur) && dur > 0) {
+          return dur;
+        }
+        if (currentSession && typeof currentSession.duration_ms === "number" &&
+            isFinite(currentSession.duration_ms) && currentSession.duration_ms > 0) {
+          return currentSession.duration_ms / 1000;
+        }
+        return 0;
+      }
+
+      function updateProgressUI() {
+        var rawCur = (video && typeof video.currentTime === "number") ? video.currentTime : 0;
+        var cur = rawCur + (baseTimeOffsetMs / 1000);
+        var dur = getEffectiveDurationSec();
         var pct = 0;
         if (isFinite(dur) && dur > 0) {
           pct = Math.max(0, Math.min(100, (cur / dur) * 100));
@@ -1247,7 +1391,8 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         }
         var base = String(currentSession.subs_vtt_url);
         var sep = (base.indexOf("?") === -1) ? "?" : "&";
-        return base + sep + "offset_ms=" + String(subOffsetMs);
+        var effectiveOffsetMs = subOffsetMs - baseTimeOffsetMs;
+        return base + sep + "offset_ms=" + String(effectiveOffsetMs);
       }
 
       function disableAllTextTracks() {
@@ -1497,12 +1642,29 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       }
 
       function ensureVideoSrc() {
-        if (!video || !currentSession || !currentSession.video_url) {
+        if (!video || !currentSession) {
           return;
         }
-        if (assignedVideoUrl !== currentSession.video_url) {
-          assignedVideoUrl = currentSession.video_url;
-          video.src = currentSession.video_url;
+        var targetUrl = null;
+        if (hasMkvCascadeUrls(currentSession)) {
+          if (!activePlaybackMode) {
+            activePlaybackMode = selectInitialCascadeMode(currentSession);
+          }
+          if (activePlaybackMode) {
+            targetUrl = getSessionModeUrl(currentSession, activePlaybackMode);
+            markModeTried(getSessionId(), activePlaybackMode);
+          }
+        }
+        if (!targetUrl && currentSession.video_url) {
+          targetUrl = currentSession.video_url;
+        }
+        if (!targetUrl) {
+          return;
+        }
+        updateSeekControlsState();
+        if (assignedVideoUrl !== targetUrl) {
+          assignedVideoUrl = targetUrl;
+          video.src = targetUrl;
         }
       }
 
@@ -1523,8 +1685,141 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         }
       }
 
+      function reloadProgressiveSource(targetUrl, offsetMs) {
+        if (!video || !targetUrl) {
+          return;
+        }
+        baseTimeOffsetMs = offsetMs;
+        assignedVideoUrl = targetUrl;
+        video.src = targetUrl;
+        if (typeof video.load === "function") {
+          try {
+            video.load();
+          } catch (eLoad) {}
+        }
+        var p;
+        try {
+          if (typeof video.play === "function") {
+            p = video.play();
+          }
+        } catch (ePlay) {
+          handlePlayError(ePlay);
+        }
+        if (p && typeof p.then === "function") {
+          p.then(null, handlePlayError);
+        }
+        if (subMode === "track") {
+          var vttUrl = buildVttUrl();
+          if (vttUrl) {
+            attachOrReloadTrackElement(vttUrl);
+          }
+        }
+        updateProgressUI();
+        updateSubtitleOverlay();
+      }
+
+      function seekProgressive(targetSec) {
+        if (!currentSession || !currentSession.fmp4_url) {
+          return;
+        }
+        var clamped = Math.max(0, Math.round(targetSec));
+        var dur = getEffectiveDurationSec();
+        if (isFinite(dur) && dur > 0 && clamped > dur) {
+          clamped = Math.floor(dur);
+        }
+        var base = String(currentSession.fmp4_url);
+        var sep = (base.indexOf("?") === -1) ? "?" : "&";
+        var targetUrl = base + sep + "t=" + String(clamped);
+        var fallbackMs = Math.round(clamped * 1000);
+
+        abortPendingSeekHead();
+        var mySeq = seekHeadSeq;
+        var done = false;
+        var timer = null;
+        var xhr = null;
+
+        try {
+          xhr = new XMLHttpRequest();
+          seekHeadXhr = xhr;
+          xhr.open("HEAD", targetUrl, true);
+          try {
+            xhr.timeout = XHR_TIMEOUT_MS;
+          } catch (eTimeout) {}
+
+          timer = setTimeout(function () {
+            if (!done) {
+              done = true;
+              try {
+                xhr.abort();
+              } catch (eAbort) {}
+              if (mySeq === seekHeadSeq) {
+                seekHeadXhr = null;
+                reloadProgressiveSource(targetUrl, fallbackMs);
+              }
+            }
+          }, XHR_TIMEOUT_MS);
+
+          xhr.onreadystatechange = function () {
+            if (xhr.readyState === 4 && !done) {
+              done = true;
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (mySeq !== seekHeadSeq) {
+                return;
+              }
+              seekHeadXhr = null;
+              var offsetMs = fallbackMs;
+              if (typeof xhr.getResponseHeader === "function") {
+                try {
+                  var hdr = xhr.getResponseHeader("X-Vid2Local-Base-Offset-Ms");
+                  if (hdr !== null && hdr !== undefined && String(hdr) !== "") {
+                    var parsed = parseInt(String(hdr), 10);
+                    if (isFinite(parsed) && parsed >= 0) {
+                      offsetMs = parsed;
+                    }
+                  }
+                } catch (eHdr) {}
+              }
+              reloadProgressiveSource(targetUrl, offsetMs);
+            }
+          };
+
+          xhr.send(null);
+        } catch (eSend) {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (!done && mySeq === seekHeadSeq) {
+            done = true;
+            seekHeadXhr = null;
+            reloadProgressiveSource(targetUrl, fallbackMs);
+          }
+        }
+      }
+
       function seekBy(deltaSec) {
         if (!video) {
+          return;
+        }
+        if (activePlaybackMode === "fmp4_progressive") {
+          if (currentSession && currentSession.has_cues === false) {
+            showToast(NO_CUES_SEEK_MSG);
+            updateSeekControlsState();
+            return;
+          }
+          var baseCur = ((typeof video.currentTime === "number") ? video.currentTime : 0) + (baseTimeOffsetMs / 1000);
+          var targetSec = baseCur + deltaSec;
+          if (targetSec < 0) {
+            targetSec = 0;
+          }
+          var effDur = getEffectiveDurationSec();
+          if (isFinite(effDur) && effDur > 0 && targetSec > effDur) {
+            targetSec = effDur;
+          }
+          seekProgressive(targetSec);
           return;
         }
         var cur = (typeof video.currentTime === "number") ? video.currentTime : 0;
@@ -1543,6 +1838,8 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       }
 
       function handleStopAction() {
+        abortPendingSeekHead();
+        baseTimeOffsetMs = 0;
         if (video) {
           try {
             video.pause();
@@ -1655,8 +1952,21 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       }
 
       function applySession(session) {
+        var prevSid = getSessionId();
         currentSession = session || null;
         window.__VID2LOCAL__ = currentSession;
+        var nextSid = getSessionId();
+        var isNewSession = (prevSid !== nextSid);
+
+        if (isNewSession || assignedVideoUrl === null) {
+          abortPendingSeekHead();
+          baseTimeOffsetMs = 0;
+          assignedVideoUrl = null;
+          activePlaybackMode = selectInitialCascadeMode(currentSession);
+        } else if (hasMkvCascadeUrls(currentSession) && !activePlaybackMode) {
+          activePlaybackMode = selectInitialCascadeMode(currentSession);
+        }
+        updateSeekControlsState();
 
         if (!currentSession || currentSession.state === "Empty") {
           setText(statusMessage, EMPTY_MSG);
@@ -1735,8 +2045,8 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         return ok;
       }
 
-      function sendCapabilityProbe() {
-        var canPlay = {
+      function collectCanPlay() {
+        return {
           h264_bp: safeCanPlay("video/mp4; codecs=\"avc1.42E01E\""),
           h264_hp: safeCanPlay("video/mp4; codecs=\"avc1.640029\""),
           aac: safeCanPlay("audio/mp4; codecs=\"mp4a.40.2\""),
@@ -1748,6 +2058,11 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
           mkv: safeCanPlay("video/x-matroska"),
           hls_native: safeCanPlay("application/vnd.apple.mpegurl")
         };
+      }
+
+      function sendCapabilityProbe() {
+        var canPlay = collectCanPlay();
+        lastCanPlay = canPlay;
 
         var apis = {
           fullscreen: !!(stage && (
@@ -1921,6 +2236,36 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
             " readyState=" + String(media.ready_state) +
             " currentTime=" + String(media.current_time) +
             (media.message ? (" message=" + media.message) : "");
+
+          var nextMode = findNextCascadeMode(currentSession);
+          if (nextMode) {
+            var prevMode = activePlaybackMode || (currentSession && currentSession.mode) || "unknown";
+            var nextUrl = getSessionModeUrl(currentSession, nextMode);
+            if (nextUrl) {
+              abortPendingSeekHead();
+              baseTimeOffsetMs = 0;
+              activePlaybackMode = nextMode;
+              markModeTried(getSessionId(), nextMode);
+              assignedVideoUrl = nextUrl;
+              updateSeekControlsState();
+              sendTelemetry({
+                type: "EVENT",
+                session_id: getSessionId(),
+                code: "fallback_mode_transition",
+                detail: "Fallback " + prevMode + " -> " + nextMode + ": " + detail,
+                media: media
+              });
+              video.src = nextUrl;
+              if (typeof video.load === "function") {
+                try {
+                  video.load();
+                } catch (eLoadFb) {}
+              }
+              safePlay();
+              return;
+            }
+          }
+
           sendTelemetry({
             type: "ERROR",
             session_id: getSessionId(),
@@ -2049,6 +2394,7 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         bindPointerEvents();
         bindVideoEvents();
         setUiState("initial");
+        lastCanPlay = collectCanPlay();
         applySession(currentSession);
 
         if (window.__VID2LOCAL_PENDING_ERROR__) {

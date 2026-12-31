@@ -14,7 +14,7 @@ use axum::http::header::{
     ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
     ETAG, IF_RANGE, PRAGMA, RANGE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use axum::routing::any;
 use axum::Router;
@@ -35,9 +35,9 @@ use tokio_util::sync::CancellationToken;
 use crate::saf_io::pread_into_pooled;
 use crate::telemetry_ring::TelemetryRing;
 use crate::types::{
-    CanPlayDto, ErrorCode, ErrorDto, EventLevel, MediaErrorInfo, ProbeResponse,
+    CanPlayDto, ErrorCode, ErrorDto, EventLevel, MediaErrorInfo, MediaMode, ProbeResponse,
     ServerControlPort, SessionState, StartServerResponse, TelemetryRequest, VirtualFileLayout,
-    WarnCode, INDEX_SESSION_PLACEHOLDER, MAX_TELEMETRY_BODY_BYTES,
+    WarnCode, HLS_REMUX_QUEUE_TIMEOUT_SECS, INDEX_SESSION_PLACEHOLDER, MAX_TELEMETRY_BODY_BYTES,
 };
 use crate::EngineRuntime;
 
@@ -380,6 +380,36 @@ fn build_router(rt: &'static EngineRuntime) -> Router {
             ),
         )
         .route(
+            "/media/{sid}/master.m3u8",
+            any(move |method: Method, Path(sid): Path<String>| {
+                handle_hls_master_any(rt, method, sid)
+            }),
+        )
+        .route(
+            "/media/{sid}/video.mkv",
+            any(
+                move |method: Method, Path(sid): Path<String>, headers: HeaderMap| {
+                    handle_mkv_direct_any(rt, method, sid, headers)
+                },
+            ),
+        )
+        .route(
+            "/media/{sid}/stream.mp4",
+            any(
+                move |method: Method, Path(sid): Path<String>, RawQuery(raw_query): RawQuery| {
+                    handle_fmp4_stream_any(rt, method, sid, raw_query)
+                },
+            ),
+        )
+        .route(
+            "/media/{sid}/{segment}",
+            any(
+                move |method: Method, Path((sid, segment)): Path<(String, String)>| {
+                    handle_hls_segment_any(rt, method, sid, segment)
+                },
+            ),
+        )
+        .route(
             "/api/telemetry",
             any(move |method: Method, headers: HeaderMap, body: Body| {
                 handle_telemetry_any(rt, method, headers, body)
@@ -420,7 +450,7 @@ async fn handle_media_any(
 ) -> Response {
     // Precedence: 410 Gone -> 415 Unsupported Media Type -> 405 Method Not Allowed
     // -> Range/If-Range (416 without semaphore) -> GET semaphore (503).
-    let (layout, state, error) = {
+    let (layout_opt, state, error) = {
         let guard = rt.session.read().unwrap_or_else(|e| e.into_inner());
         let Some(active) = guard.as_ref() else {
             return no_store_empty(StatusCode::GONE);
@@ -428,7 +458,11 @@ async fn handle_media_any(
         if active.state == SessionState::Empty || active.session_id != sid {
             return no_store_empty(StatusCode::GONE);
         }
-        (active.layout.clone(), active.state, active.error.clone())
+        (
+            active.mp4_layout().cloned(),
+            active.state,
+            active.error.clone(),
+        )
     };
 
     if state == SessionState::Negotiated {
@@ -443,6 +477,10 @@ async fn handle_media_any(
         true
     } else {
         return method_not_allowed("GET, HEAD");
+    };
+
+    let Some(layout) = layout_opt else {
+        return no_store_empty(StatusCode::NOT_FOUND);
     };
 
     let total_len = layout.virtual_len;
@@ -668,6 +706,488 @@ fn parse_offset_ms_query(raw_query: Option<&str>) -> i64 {
     0
 }
 
+fn parse_seek_time_query(raw_query: Option<&str>) -> f64 {
+    let Some(q) = raw_query else {
+        return 0.0;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "t" {
+                if let Ok(parsed) = v.trim().parse::<f64>() {
+                    if parsed.is_finite() && parsed >= 0.0 {
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn parse_hls_segment_name(segment: &str) -> Option<usize> {
+    let rest = segment.strip_prefix("seg_")?;
+    let num_str = rest.strip_suffix(".ts")?;
+    if !is_ascii_digits(num_str) {
+        return None;
+    }
+    num_str.parse::<usize>().ok()
+}
+
+fn lookup_mkv_session_checked(
+    rt: &'static EngineRuntime,
+    sid: &str,
+    method: &Method,
+) -> Result<(Option<Arc<crate::types::MkvSession>>, bool), Response> {
+    let (mkv_opt, state, error) = {
+        let guard = rt.session.read().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return Err(no_store_empty(StatusCode::GONE));
+        };
+        if active.state == SessionState::Empty || active.session_id != sid {
+            return Err(no_store_empty(StatusCode::GONE));
+        }
+        (
+            active.mkv_session().cloned(),
+            active.state,
+            active.error.clone(),
+        )
+    };
+
+    if state == SessionState::Negotiated {
+        if let Some(err) = error {
+            return Err(json_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                &err,
+                false,
+            ));
+        }
+    }
+
+    let is_head = if *method == Method::GET {
+        false
+    } else if *method == Method::HEAD {
+        true
+    } else {
+        return Err(method_not_allowed("GET, HEAD"));
+    };
+
+    Ok((mkv_opt, is_head))
+}
+
+async fn acquire_remux_and_media_permits(
+    rt: &'static EngineRuntime,
+) -> Result<(OwnedSemaphorePermit, OwnedSemaphorePermit), Response> {
+    // Strict anti-deadlock order: acquire hls_remux_sem FIRST (10s timeout),
+    // then media_sem via try_acquire_owned so video.mp4/video.mkv are never starved.
+    let remux_fut = rt.hls_remux_sem.clone().acquire_owned();
+    let remux_permit = match tokio::time::timeout(
+        Duration::from_secs(HLS_REMUX_QUEUE_TIMEOUT_SECS),
+        remux_fut,
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        _ => {
+            rt.telemetry.record(
+                EventLevel::Warn,
+                ErrorCode::ErrHttpMaxConns.as_str(),
+                "hls remux queue timeout",
+            );
+            let err = ErrorDto::new(
+                ErrorCode::ErrHttpMaxConns,
+                "max concurrent HLS/fMP4 remux streams reached",
+            );
+            let mut resp = json_response(StatusCode::SERVICE_UNAVAILABLE, &err, false);
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            return Err(resp);
+        }
+    };
+
+    let media_permit = match rt.media_sem.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            rt.telemetry.record(
+                EventLevel::Warn,
+                ErrorCode::ErrHttpMaxConns.as_str(),
+                "max concurrent media streams reached",
+            );
+            let err = ErrorDto::new(
+                ErrorCode::ErrHttpMaxConns,
+                "max concurrent media streams reached",
+            );
+            let mut resp = json_response(StatusCode::SERVICE_UNAVAILABLE, &err, false);
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+            return Err(resp);
+        }
+    };
+
+    Ok((remux_permit, media_permit))
+}
+
+async fn handle_hls_master_any(
+    rt: &'static EngineRuntime,
+    method: Method,
+    sid: String,
+) -> Response {
+    let (mkv_opt, is_head) = match lookup_mkv_session_checked(rt, &sid, &method) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let Some(mkv) = mkv_opt else {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    };
+
+    if !mkv.has_cues {
+        let err = ErrorDto::new(
+            ErrorCode::ErrMediaMkvNoCues,
+            "MKV container has no Cues index; virtual HLS playlist is unavailable",
+        );
+        return json_response(StatusCode::NOT_FOUND, &err, false);
+    }
+
+    let playlist = match crate::virtual_hls::render_master_m3u8(&sid, &mkv.segments) {
+        Ok(p) => p,
+        Err(err) => return json_response(StatusCode::NOT_FOUND, &err, false),
+    };
+
+    let len = playlist.len();
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(playlist)
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/vnd.apple.mpegurl"),
+    );
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+        h.insert(CONTENT_LENGTH, v);
+    }
+    resp
+}
+
+async fn handle_hls_segment_any(
+    rt: &'static EngineRuntime,
+    method: Method,
+    sid: String,
+    segment: String,
+) -> Response {
+    let Some(seg_index) = parse_hls_segment_name(&segment) else {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    };
+
+    let (mkv_opt, is_head) = match lookup_mkv_session_checked(rt, &sid, &method) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let Some(mkv) = mkv_opt else {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    };
+
+    if !mkv.has_cues
+        || !mkv
+            .segments
+            .iter()
+            .any(|s| s.index as usize == seg_index)
+    {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    }
+
+    if is_head {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        let h = resp.headers_mut();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+        h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return resp;
+    }
+
+    let (remux_permit, media_permit) = match acquire_remux_and_media_permits(rt).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    let telemetry = Arc::clone(&rt.telemetry);
+    telemetry.active_media_conns.fetch_add(1, Ordering::Relaxed);
+    let join_res = tokio::task::spawn_blocking(move || {
+        let _remux_guard = remux_permit;
+        let _media_guard = MediaConnGuard::new_already_counted(telemetry, media_permit);
+        crate::virtual_hls::remux_hls_segment_ts(&mkv, seg_index)
+    })
+    .await;
+
+    let remux_res = match join_res {
+        Ok(r) => r,
+        Err(join_err) => {
+            let err = ErrorDto::new(
+                ErrorCode::ErrInternal,
+                format!("HLS remux task failed: {join_err}"),
+            );
+            rt.telemetry
+                .record(EventLevel::Error, &err.code, &err.detail);
+            return json_response(StatusCode::INTERNAL_SERVER_ERROR, &err, false);
+        }
+    };
+
+    match remux_res {
+        Ok(ts_bytes) => {
+            let len = ts_bytes.len();
+            let mut resp = Response::new(Body::from(ts_bytes));
+            *resp.status_mut() = StatusCode::OK;
+            let h = resp.headers_mut();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp2t"));
+            h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+                h.insert(CONTENT_LENGTH, v);
+            }
+            resp
+        }
+        Err(err) => {
+            rt.telemetry
+                .record(EventLevel::Warn, &err.code, &err.detail);
+            let status = if err.code == ErrorCode::ErrMediaMkvSegmentTooLarge.as_str() {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            json_response(status, &err, false)
+        }
+    }
+}
+
+async fn handle_mkv_direct_any(
+    rt: &'static EngineRuntime,
+    method: Method,
+    sid: String,
+    headers: HeaderMap,
+) -> Response {
+    let (mkv_opt, is_head) = match lookup_mkv_session_checked(rt, &sid, &method) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let Some(mkv) = mkv_opt else {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    };
+
+    let layout = VirtualFileLayout {
+        mode: MediaMode::DirectMkv,
+        segment0: Bytes::new(),
+        file: Arc::clone(&mkv.file),
+        segment1_start: 0,
+        segment1_end: mkv.file_size,
+        virtual_len: mkv.file_size,
+    };
+
+    let total_len = layout.virtual_len;
+    let etag = layout.etag(&sid);
+
+    match evaluate_range_headers(&headers, total_len, &etag) {
+        RangeDecision::NotSatisfiable => {
+            let mut resp = no_store_empty(StatusCode::RANGE_NOT_SATISFIABLE);
+            let h = resp.headers_mut();
+            h.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            if let Ok(v) = HeaderValue::from_str(&etag) {
+                h.insert(ETAG, v);
+            }
+            if let Ok(v) = HeaderValue::from_str(&format!("bytes */{total_len}")) {
+                h.insert(CONTENT_RANGE, v);
+            }
+            resp
+        }
+        RangeDecision::Full => {
+            if is_head {
+                let mut resp = Response::new(Body::empty());
+                *resp.status_mut() = StatusCode::OK;
+                insert_common_media_headers(
+                    resp.headers_mut(),
+                    "video/x-matroska",
+                    &etag,
+                    total_len,
+                );
+                return resp;
+            }
+            let Ok(permit) = rt.media_sem.clone().try_acquire_owned() else {
+                rt.telemetry.record(
+                    EventLevel::Warn,
+                    ErrorCode::ErrHttpMaxConns.as_str(),
+                    "max concurrent media streams reached",
+                );
+                let mut resp = no_store_empty(StatusCode::SERVICE_UNAVAILABLE);
+                resp.headers_mut()
+                    .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+                return resp;
+            };
+            let full_range = ByteRange {
+                start: 0,
+                end: total_len.saturating_sub(1),
+            };
+            let body = spawn_range_stream(rt, layout, vec![full_range], None, permit);
+            let mut resp = Response::new(body);
+            *resp.status_mut() = StatusCode::OK;
+            insert_common_media_headers(
+                resp.headers_mut(),
+                "video/x-matroska",
+                &etag,
+                total_len,
+            );
+            resp
+        }
+        RangeDecision::Partial(ranges) => {
+            if ranges.len() == 1 {
+                let r = ranges[0];
+                let content_range = format!("bytes {}-{}/{total_len}", r.start, r.end);
+                if is_head {
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    insert_common_media_headers(
+                        resp.headers_mut(),
+                        "video/x-matroska",
+                        &etag,
+                        r.len(),
+                    );
+                    if let Ok(v) = HeaderValue::from_str(&content_range) {
+                        resp.headers_mut().insert(CONTENT_RANGE, v);
+                    }
+                    return resp;
+                }
+                let Ok(permit) = rt.media_sem.clone().try_acquire_owned() else {
+                    rt.telemetry.record(
+                        EventLevel::Warn,
+                        ErrorCode::ErrHttpMaxConns.as_str(),
+                        "max concurrent media streams reached",
+                    );
+                    let mut resp = no_store_empty(StatusCode::SERVICE_UNAVAILABLE);
+                    resp.headers_mut()
+                        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+                    return resp;
+                };
+                let body = spawn_range_stream(rt, layout, vec![r], None, permit);
+                let mut resp = Response::new(body);
+                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                insert_common_media_headers(
+                    resp.headers_mut(),
+                    "video/x-matroska",
+                    &etag,
+                    r.len(),
+                );
+                if let Ok(v) = HeaderValue::from_str(&content_range) {
+                    resp.headers_mut().insert(CONTENT_RANGE, v);
+                }
+                resp
+            } else {
+                let boundary = make_multipart_boundary();
+                let content_type = format!("multipart/byteranges; boundary={boundary}");
+                let content_len = multipart_content_length(&boundary, &ranges, total_len);
+                if is_head {
+                    let mut resp = Response::new(Body::empty());
+                    *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                    insert_common_media_headers(
+                        resp.headers_mut(),
+                        &content_type,
+                        &etag,
+                        content_len,
+                    );
+                    return resp;
+                }
+                let Ok(permit) = rt.media_sem.clone().try_acquire_owned() else {
+                    rt.telemetry.record(
+                        EventLevel::Warn,
+                        ErrorCode::ErrHttpMaxConns.as_str(),
+                        "max concurrent media streams reached",
+                    );
+                    let mut resp = no_store_empty(StatusCode::SERVICE_UNAVAILABLE);
+                    resp.headers_mut()
+                        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+                    return resp;
+                };
+                let body = spawn_range_stream(rt, layout, ranges, Some(boundary), permit);
+                let mut resp = Response::new(body);
+                *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+                insert_common_media_headers(
+                    resp.headers_mut(),
+                    &content_type,
+                    &etag,
+                    content_len,
+                );
+                resp
+            }
+        }
+    }
+}
+
+async fn handle_fmp4_stream_any(
+    rt: &'static EngineRuntime,
+    method: Method,
+    sid: String,
+    raw_query: Option<String>,
+) -> Response {
+    let (mkv_opt, is_head) = match lookup_mkv_session_checked(rt, &sid, &method) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let Some(mkv) = mkv_opt else {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    };
+
+    let requested_sec = parse_seek_time_query(raw_query.as_deref());
+    let base_offset_header = HeaderName::from_static("x-vid2local-base-offset-ms");
+
+    if is_head {
+        let (_cue, offset_ms) =
+            crate::fmp4_progressive::resolve_seek_offset(&mkv.metadata, requested_sec);
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::OK;
+        let h = resp.headers_mut();
+        h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+        h.insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+        h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        if let Ok(v) = HeaderValue::from_str(&offset_ms.to_string()) {
+            h.insert(base_offset_header, v);
+        }
+        return resp;
+    }
+
+    let (remux_permit, media_permit) = match acquire_remux_and_media_permits(rt).await {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
+    match crate::fmp4_progressive::stream_fmp4_progressive(
+        mkv,
+        requested_sec,
+        remux_permit,
+        media_permit,
+    ) {
+        Ok((offset_ms, rx)) => {
+            let mut resp = Response::new(Body::new(BytesReceiverBody { rx }));
+            *resp.status_mut() = StatusCode::OK;
+            let h = resp.headers_mut();
+            h.insert(CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+            h.insert(ACCEPT_RANGES, HeaderValue::from_static("none"));
+            h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            if let Ok(v) = HeaderValue::from_str(&offset_ms.to_string()) {
+                h.insert(base_offset_header, v);
+            }
+            resp
+        }
+        Err(err) => {
+            rt.telemetry
+                .record(EventLevel::Warn, &err.code, &err.detail);
+            json_response(StatusCode::INTERNAL_SERVER_ERROR, &err, false)
+        }
+    }
+}
+
 fn insert_common_media_headers(
     headers: &mut HeaderMap,
     content_type: &str,
@@ -699,6 +1219,13 @@ impl MediaConnGuard {
             _permit: permit,
         }
     }
+
+    fn new_already_counted(telemetry: Arc<TelemetryRing>, permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            telemetry,
+            _permit: permit,
+        }
+    }
 }
 
 impl Drop for MediaConnGuard {
@@ -722,6 +1249,27 @@ impl HttpBody for ChannelBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         self.rx.poll_recv(cx)
+    }
+}
+
+struct BytesReceiverBody {
+    rx: mpsc::Receiver<Result<Bytes, io::Error>>,
+}
+
+impl HttpBody for BytesReceiverBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

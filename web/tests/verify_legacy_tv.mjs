@@ -441,6 +441,7 @@ function createHarness(options = {}) {
   video.textTracks = [];
   video.playCalls = 0;
   video.pauseCalls = 0;
+  video.loadCalls = 0;
   video.play = function () {
     video.playCalls += 1;
     video.paused = false;
@@ -452,6 +453,9 @@ function createHarness(options = {}) {
   video.pause = function () {
     video.pauseCalls += 1;
     video.paused = true;
+  };
+  video.load = function () {
+    video.loadCalls += 1;
   };
   video.canPlayType = function (mime) {
     if (mime.indexOf("avc1.42E01E") !== -1) return "probably";
@@ -479,6 +483,7 @@ function createHarness(options = {}) {
       responseText: "",
       bodyRaw: "",
       body: null,
+      responseHeaders: {},
       onreadystatechange: null
     };
     xhrRequests.push(rec);
@@ -497,6 +502,15 @@ function createHarness(options = {}) {
       },
       setRequestHeader(k, v) {
         rec.headers[k] = v;
+      },
+      getResponseHeader(name) {
+        const target = String(name || "").toLowerCase();
+        for (const k of Object.keys(rec.responseHeaders || {})) {
+          if (k.toLowerCase() === target) {
+            return rec.responseHeaders[k];
+          }
+        }
+        return null;
       },
       abort() {
         rec.aborted = true;
@@ -1359,6 +1373,261 @@ runTest("@sc-subtitles-dual-pipeline-14 conmutacion a <track> sin soporte revier
   assert.equal(makeSubsText(hStubborn.elements["sub-overlay"]), "Sigue en overlay");
   const errsStubborn = hStubborn.xhrRequests.filter((r) => r.body && r.body.code === "ERR_SUB_TRACK_IGNORED_BY_TV");
   assert.equal(errsStubborn.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// (d) MKV Virtual HLS v3 y fallbacks deterministas (T3)
+// ---------------------------------------------------------------------------
+
+runTest("T3 isSessionReady acepta hls_url, mkv_url y fmp4_url sin video_url", () => {
+  const cases = [
+    {
+      name: "hls_url",
+      session: {
+        state: "Negotiated",
+        active: true,
+        session_id: "mkv-hls",
+        video_url: null,
+        hls_url: "/media/mkv-hls/master.m3u8",
+        mkv_url: null,
+        fmp4_url: null,
+        has_cues: true,
+        error: null
+      },
+      canPlayMime: (mime) => (mime.indexOf("mpegurl") !== -1 ? "probably" : ""),
+      expectedSrc: "/media/mkv-hls/master.m3u8"
+    },
+    {
+      name: "mkv_url",
+      session: {
+        state: "Negotiated",
+        active: true,
+        session_id: "mkv-direct",
+        video_url: null,
+        hls_url: null,
+        mkv_url: "/media/mkv-direct/video.mkv",
+        fmp4_url: null,
+        has_cues: true,
+        error: null
+      },
+      canPlayMime: (mime) => (mime.indexOf("x-matroska") !== -1 ? "maybe" : ""),
+      expectedSrc: "/media/mkv-direct/video.mkv"
+    },
+    {
+      name: "fmp4_url",
+      session: {
+        state: "Negotiated",
+        active: true,
+        session_id: "mkv-fmp4",
+        video_url: null,
+        hls_url: null,
+        mkv_url: null,
+        fmp4_url: "/media/mkv-fmp4/stream.mp4",
+        has_cues: true,
+        error: null
+      },
+      canPlayMime: () => "",
+      expectedSrc: "/media/mkv-fmp4/stream.mp4"
+    }
+  ];
+
+  for (const tc of cases) {
+    const h = createHarness({
+      initialSession: tc.session,
+      videoOverrides: { canPlayType: tc.canPlayMime }
+    });
+    h.fireLoad();
+    h.startPlaybackViaOk();
+    assert.equal(h.video.src, tc.expectedSrc, `Debe iniciar con ${tc.name}`);
+    assert.equal(h.video.playCalls, 1, `Debe invocar play() para ${tc.name}`);
+    assert.equal(h.elements["initial-overlay"].style.display, "none");
+  }
+});
+
+runTest("T3 cascada virtual_hls_v3 -> direct_mkv -> fmp4_progressive suprime diagPanel en fallbacks intermedios", () => {
+  const mkvSession = {
+    state: "Negotiated",
+    active: true,
+    session_id: "mkv-cascade-1",
+    video_url: null,
+    hls_url: "/media/mkv-cascade-1/master.m3u8",
+    mkv_url: "/media/mkv-cascade-1/video.mkv",
+    fmp4_url: "/media/mkv-cascade-1/stream.mp4",
+    duration_ms: 600000,
+    has_cues: true,
+    mode: "virtual_hls_v3",
+    warnings: [],
+    error: null
+  };
+
+  const h = createHarness({
+    initialSession: mkvSession,
+    videoOverrides: {
+      canPlayType(mime) {
+        if (mime.indexOf("mpegurl") !== -1) return "probably";
+        if (mime.indexOf("x-matroska") !== -1) return "maybe";
+        return "probably";
+      }
+    }
+  });
+  h.fireLoad();
+  h.startPlaybackViaOk();
+  assert.equal(h.video.src, "/media/mkv-cascade-1/master.m3u8");
+
+  // 1er error: virtual_hls_v3 -> direct_mkv (suprime diagPanel)
+  h.video.error = { code: 4, message: "hls not supported" };
+  h.video.dispatchEvent("error");
+  assert.equal(h.video.src, "/media/mkv-cascade-1/video.mkv");
+  assert.equal(h.elements["diag-panel"].style.display, "none");
+  assert.equal(
+    h.xhrRequests.filter((r) => r.body && r.body.code === "ERR_TV_MEDIA_ERROR").length,
+    0,
+    "No debe reportar ERR_TV_MEDIA_ERROR fatal en fallback intermedio"
+  );
+  assert.equal(
+    h.xhrRequests.filter((r) => r.body && r.body.code === "fallback_mode_transition").length,
+    1
+  );
+
+  // 2do error: direct_mkv -> fmp4_progressive (suprime diagPanel)
+  h.video.error = { code: 3, message: "mkv decode fail" };
+  h.video.dispatchEvent("error");
+  assert.equal(h.video.src, "/media/mkv-cascade-1/stream.mp4");
+  assert.equal(h.elements["diag-panel"].style.display, "none");
+  assert.equal(
+    h.xhrRequests.filter((r) => r.body && r.body.code === "fallback_mode_transition").length,
+    2
+  );
+
+  // 3er error: sin mas modos en la cascada -> abre diagPanel con ERR_TV_MEDIA_ERROR (sin bucle infinito)
+  h.video.error = { code: 2, message: "fmp4 network fail" };
+  h.video.dispatchEvent("error");
+  assert.equal(h.elements["diag-panel"].style.display, "block");
+  assert.match(h.elements["diag-error-code"].textContent, /ERR_TV_MEDIA_ERROR/);
+  assert.equal(
+    h.xhrRequests.filter((r) => r.body && r.body.code === "ERR_TV_MEDIA_ERROR").length,
+    1
+  );
+});
+
+runTest("T3 seekProgressive envia HEAD, lee X-Vid2Local-Base-Offset-Ms, actualiza progreso y VTT offset_ms", () => {
+  const trackObj = { mode: "disabled" };
+  const h = createHarness({
+    initialSession: {
+      state: "Negotiated",
+      active: true,
+      session_id: "mkv-prog-1",
+      video_url: null,
+      hls_url: "/media/mkv-prog-1/master.m3u8",
+      mkv_url: null,
+      fmp4_url: "/media/mkv-prog-1/stream.mp4",
+      subs_vtt_url: "/media/mkv-prog-1/subs.vtt",
+      duration_ms: 600000,
+      has_cues: true,
+      mode: "fmp4_progressive",
+      warnings: [],
+      error: null
+    },
+    videoOverrides: {
+      duration: Infinity,
+      textTracks: [trackObj],
+      canPlayType: () => ""
+    },
+    xhrHandler(rec) {
+      if (rec.method === "HEAD" && rec.url === "/media/mkv-prog-1/stream.mp4?t=30") {
+        rec.readyState = 4;
+        rec.status = 200;
+        rec.responseHeaders = { "X-Vid2Local-Base-Offset-Ms": "28500" };
+        if (rec.onreadystatechange) rec.onreadystatechange();
+      } else if (rec.method === "HEAD" && rec.url === "/media/mkv-prog-1/stream.mp4?t=60") {
+        // Sin header -> fallback Math.round(targetSec * 1000)
+        rec.readyState = 4;
+        rec.status = 200;
+        rec.responseHeaders = {};
+        if (rec.onreadystatechange) rec.onreadystatechange();
+      }
+    }
+  });
+
+  h.fireLoad();
+  h.startPlaybackViaOk();
+  assert.equal(h.video.src, "/media/mkv-prog-1/stream.mp4");
+
+  // Activar <track> antes del seek para comprobar recarga con offset_ms ajustado
+  h.triggerKey(405);
+  h.triggerKey(13);
+  h.triggerKey(461);
+  assert.equal(trackObj.mode, "showing");
+
+  // FF (+30s) -> HEAD previo con X-Vid2Local-Base-Offset-Ms: 28500
+  h.video.currentTime = 0;
+  h.triggerKey(417);
+  const head1 = h.xhrRequests.find((r) => r.method === "HEAD" && r.url === "/media/mkv-prog-1/stream.mp4?t=30");
+  assert.ok(head1, "Debe ejecutar HEAD previo antes de recargar video.src");
+  assert.equal(h.video.src, "/media/mkv-prog-1/stream.mp4?t=30");
+  assert.ok(h.video.loadCalls >= 1, "Debe llamar video.load() tras actualizar video.src");
+
+  // updateProgressUI() suma baseTimeOffsetMs/1000 (28.5 + 1.5 = 30s) y usa duration_ms/1000 (600s = 10:00)
+  h.video.currentTime = 1.5;
+  h.video.dispatchEvent("timeupdate");
+  assert.equal(h.elements["time-label"].textContent, "00:30 / 10:00");
+  assert.equal(h.elements["progress-fill"].style.width, "5%");
+
+  // <track> VTT debe restar baseTimeOffsetMs (0 - 28500 = -28500)
+  let trackEls = h.video.childNodes.filter((n) => n.tagName === "TRACK");
+  assert.equal(trackEls.length, 1);
+  assert.equal(trackEls[0].getAttribute("src"), "/media/mkv-prog-1/subs.vtt?offset_ms=-28500");
+
+  // Otro seek (+30s desde 30s -> t=60) sin header -> fallback baseTimeOffsetMs = 60000
+  h.triggerKey(417);
+  const head2 = h.xhrRequests.find((r) => r.method === "HEAD" && r.url === "/media/mkv-prog-1/stream.mp4?t=60");
+  assert.ok(head2, "Debe ejecutar HEAD para t=60");
+  h.video.currentTime = 0;
+  h.video.dispatchEvent("timeupdate");
+  assert.equal(h.elements["time-label"].textContent, "01:00 / 10:00");
+
+  // Stop resetea baseTimeOffsetMs = 0
+  h.triggerKey(413);
+  assert.equal(h.elements["time-label"].textContent, "00:00 / 10:00");
+});
+
+runTest("T3 fmp4_progressive con has_cues===false deshabilita FF/RW con aviso visual sin recargar stream.mp4?t=", () => {
+  const h = createHarness({
+    initialSession: {
+      state: "Negotiated",
+      active: true,
+      session_id: "mkv-nocues",
+      video_url: null,
+      hls_url: null,
+      mkv_url: null,
+      fmp4_url: "/media/mkv-nocues/stream.mp4",
+      duration_ms: 300000,
+      has_cues: false,
+      mode: "fmp4_progressive",
+      warnings: [{ code: "ERR_MEDIA_MKV_NO_CUES", detail: "Sin tabla Cues" }],
+      error: null
+    },
+    videoOverrides: {
+      duration: NaN,
+      canPlayType: () => ""
+    }
+  });
+
+  h.fireLoad();
+  h.startPlaybackViaOk();
+  assert.equal(h.video.src, "/media/mkv-nocues/stream.mp4");
+  assert.equal(h.elements["btn-rw"].disabled, true);
+  assert.equal(h.elements["btn-ff"].disabled, true);
+
+  h.triggerKey(417); // FF
+  h.triggerKey(412); // RW
+
+  const headReqs = h.xhrRequests.filter((r) => r.method === "HEAD");
+  assert.equal(headReqs.length, 0, "No debe emitir HEAD stream.mp4?t= cuando has_cues === false");
+  assert.equal(h.video.src, "/media/mkv-nocues/stream.mp4");
+  assert.equal(h.elements["toast-banner"].style.display, "block");
+  assert.match(h.elements["toast-banner"].textContent, /Cues/i);
+  assert.equal(h.elements["diag-panel"].style.display, "none");
 });
 
 console.log(`ALL ${passed} TESTS PASSED`);

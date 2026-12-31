@@ -28,6 +28,7 @@ getrandom = "0.2"
 log = "0.4"
 chardetng = "0.1"
 encoding_rs = "0.8"
+matroska-demuxer = "0.8.3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
