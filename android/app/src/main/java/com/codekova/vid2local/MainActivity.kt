@@ -156,7 +156,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        runCatching { enableEdgeToEdge() }
 
         safHelper = SafDocumentHelper(
             resolver = AndroidSafResolver(this),
@@ -204,11 +204,6 @@ class MainActivity : ComponentActivity() {
 
         val notificationGranted = hasNotificationPermission()
         uiState = uiState.copy(notificationPermissionGranted = notificationGranted)
-        if (!notificationGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-
-        bindLanStreamService()
 
         setContent {
             MaterialTheme {
@@ -223,10 +218,26 @@ class MainActivity : ComponentActivity() {
                     onOpenBatterySettings = { launchBatteryOptimizationSettings() },
                     onRequestNotificationPermission = {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            runCatching {
+                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
                         }
                     }
                 )
+            }
+        }
+
+        window.decorView.post {
+            runCatching { bindLanStreamService() }.onFailure { ex ->
+                uiState = uiState.copy(
+                    lastErrorCode = LanStreamConstants.ERR_INTERNAL,
+                    lastErrorMessage = ex.message ?: "No se pudo enlazar el servicio :server."
+                )
+            }
+            if (!notificationGranted && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                runCatching {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
         }
     }
@@ -377,8 +388,9 @@ class MainActivity : ComponentActivity() {
         }
         if (boundService == null) {
             pendingBatteryAudit = true
-            val restricted = !getSystemService(android.os.PowerManager::class.java)
-                .isIgnoringBatteryOptimizations(packageName)
+            val restricted = getSystemService(android.os.PowerManager::class.java)
+                ?.let { !it.isIgnoringBatteryOptimizations(packageName) }
+                ?: false
             uiState = uiState.copy(batteryOptimizationRestricted = restricted)
             return
         }
