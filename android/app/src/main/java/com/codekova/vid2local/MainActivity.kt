@@ -121,7 +121,37 @@ class MainActivity : ComponentActivity() {
             selectedUriPersisted = pickResult.isPersisted,
             warnings = (uiState.warnings + pickResult.warnings).takeLast(12)
         )
-        sendSelectedMediaToService(pickResult.uriString, pickResult.isPersisted)
+        sendSelectedMediaToService(
+            videoUriString = pickResult.uriString,
+            videoPreviouslyPersisted = pickResult.isPersisted,
+            subUriString = uiState.subtitleUriString,
+            subPreviouslyPersisted = uiState.subtitleUriPersisted
+        )
+    }
+
+    private val openSubtitleLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != RESULT_OK) {
+            return@registerForActivityResult
+        }
+        val uri = result.data?.data ?: return@registerForActivityResult
+        val pickResult = safHelper.persistReadPermission(uri.toString())
+        uiState = uiState.copy(
+            subtitleUriString = pickResult.uriString,
+            subtitleFileName = pickResult.displayName,
+            subtitleUriPersisted = pickResult.isPersisted,
+            warnings = (uiState.warnings + pickResult.warnings).takeLast(12)
+        )
+        val videoUri = uiState.selectedUriString
+        if (!videoUri.isNullOrBlank()) {
+            sendSelectedMediaToService(
+                videoUriString = videoUri,
+                videoPreviouslyPersisted = uiState.selectedUriPersisted,
+                subUriString = pickResult.uriString,
+                subPreviouslyPersisted = pickResult.isPersisted
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -187,6 +217,8 @@ class MainActivity : ComponentActivity() {
                     onStartServer = { startLanServer() },
                     onStopServer = { stopLanServer() },
                     onPickVideo = { openDocumentLauncher.launch(SafDocumentHelper.createOpenDocumentIntent()) },
+                    onPickSubtitle = { openSubtitleLauncher.launch(SafDocumentHelper.createOpenDocumentIntent()) },
+                    onClearSubtitle = { clearSelectedSubtitle() },
                     onCopyUrl = { url -> copyToClipboard(url) },
                     onOpenBatterySettings = { launchBatteryOptimizationSettings() },
                     onRequestNotificationPermission = {
@@ -279,7 +311,29 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun sendSelectedMediaToService(uriString: String, previouslyPersisted: Boolean) {
+    private fun clearSelectedSubtitle() {
+        uiState = uiState.copy(
+            subtitleUriString = null,
+            subtitleFileName = null,
+            subtitleUriPersisted = false
+        )
+        val videoUri = uiState.selectedUriString
+        if (!videoUri.isNullOrBlank()) {
+            sendSelectedMediaToService(
+                videoUriString = videoUri,
+                videoPreviouslyPersisted = uiState.selectedUriPersisted,
+                subUriString = null,
+                subPreviouslyPersisted = false
+            )
+        }
+    }
+
+    private fun sendSelectedMediaToService(
+        videoUriString: String,
+        videoPreviouslyPersisted: Boolean,
+        subUriString: String? = null,
+        subPreviouslyPersisted: Boolean = false
+    ) {
         val service = boundService
         if (service == null) {
             uiState = uiState.copy(
@@ -289,11 +343,13 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val openResult = safHelper.openAndSendParcelFd(
-            uriString = uriString,
-            previouslyPersisted = previouslyPersisted
-        ) { pfd, displayName ->
-            service.loadMedia(pfd, displayName)
+        val openResult = safHelper.openAndSendParcelFds(
+            videoUriString = videoUriString,
+            videoPreviouslyPersisted = videoPreviouslyPersisted,
+            subUriString = subUriString,
+            subPreviouslyPersisted = subPreviouslyPersisted
+        ) { videoPfd, videoName, subPfd, subName ->
+            service.loadMedia(videoPfd, videoName, subPfd, subName)
         }
 
         when (openResult) {
@@ -378,6 +434,8 @@ private fun Vid2LocalScreen(
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
     onPickVideo: () -> Unit,
+    onPickSubtitle: () -> Unit,
+    onClearSubtitle: () -> Unit,
     onCopyUrl: (String) -> Unit,
     onOpenBatterySettings: () -> Unit,
     onRequestNotificationPermission: () -> Unit
@@ -444,6 +502,23 @@ private fun Vid2LocalScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(state.selectedFileName?.let { "Video: $it" } ?: "Seleccionar video SAF")
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onPickSubtitle,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(state.subtitleFileName?.let { "Sub: $it" } ?: "Subtítulo opcional SAF")
+                }
+                if (state.subtitleUriString != null) {
+                    OutlinedButton(onClick = onClearSubtitle) {
+                        Text("Quitar")
+                    }
+                }
             }
 
             if (state.batteryOptimizationRestricted) {

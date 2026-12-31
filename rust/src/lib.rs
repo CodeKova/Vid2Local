@@ -8,6 +8,7 @@ pub mod http_server;
 pub mod jni_bridge;
 pub mod mp4_inspector;
 pub mod saf_io;
+pub mod subtitles;
 pub mod telemetry_ring;
 pub mod types;
 pub mod virtual_faststart;

@@ -1,7 +1,10 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
-use crate::types::{ErrorCode, MediaInspection, WarnCode, WarningDto, MAX_MOOV_BYTES};
+use crate::types::{
+    ErrorCode, ErrorDto, MediaInspection, Mp4Tx3gTrackInfo, WarnCode, WarningDto, MAX_MOOV_BYTES,
+    MAX_SUBTITLE_BYTES,
+};
 
 const AVI_MAGIC_RIFF: &[u8; 4] = b"RIFF";
 const AVI_MAGIC_AVI: &[u8; 4] = b"AVI ";
@@ -82,7 +85,6 @@ struct VideoTrackInfo {
     codec: VideoCodecKind,
     duration_s: f64,
     nominal_fps: f64,
-    #[allow(dead_code)]
     is_vfr: bool,
 }
 
@@ -97,6 +99,7 @@ struct ParsedMoov {
     mvhd_duration_s: f64,
     video_tracks: Vec<VideoTrackInfo>,
     audio_tracks: Vec<AudioTrackInfo>,
+    tx3g_tracks: Vec<Mp4Tx3gTrackInfo>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -689,6 +692,17 @@ pub fn inspect_mp4(
         None => format!("{} (no audio)", video.codec.summary()),
     };
 
+    let nominal_fps_milli = if video.nominal_fps > 0.0 && video.nominal_fps.is_finite() {
+        let milli = (video.nominal_fps * 1000.0).round();
+        if milli >= 1.0 && milli <= u32::MAX as f64 {
+            Some(milli as u32)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     Ok(MediaInspection {
         file_size,
         ftyp_start,
@@ -710,7 +724,176 @@ pub fn inspect_mp4(
         needs_hevc_check,
         needs_vp9_check,
         pending_probe_reason,
+        nominal_fps_milli,
+        is_vfr: video.is_vfr,
+        tx3g_tracks: parsed.tx3g_tracks,
     })
+}
+
+pub fn select_preferred_tx3g_track(tracks: &[Mp4Tx3gTrackInfo]) -> Option<&Mp4Tx3gTrackInfo> {
+    if let Some(spanish) = tracks.iter().find(|t| {
+        !t.sample_sizes.is_empty()
+            && (t.language.eq_ignore_ascii_case("spa") || t.language.eq_ignore_ascii_case("es"))
+    }) {
+        return Some(spanish);
+    }
+    tracks.iter().find(|t| !t.sample_sizes.is_empty())
+}
+
+pub fn extract_tx3g_track_as_srt(file: &File, track: &Mp4Tx3gTrackInfo) -> Result<Vec<u8>, ErrorDto> {
+    // Enforce MAX_SUBTITLE_BYTES strictly BEFORE allocating any sample buffers.
+    let mut total_bytes: u64 = 0;
+    for &sz in &track.sample_sizes {
+        total_bytes = total_bytes
+            .checked_add(u64::from(sz))
+            .ok_or_else(|| ErrorDto::new(ErrorCode::ErrSubTooLarge, "tx3g sample size sum overflow"))?;
+        if total_bytes > MAX_SUBTITLE_BYTES as u64 {
+            return Err(ErrorDto::new(
+                ErrorCode::ErrSubTooLarge,
+                format!(
+                    "Embedded tx3g track size exceeds {} bytes",
+                    MAX_SUBTITLE_BYTES
+                ),
+            ));
+        }
+    }
+
+    let sample_count = track
+        .sample_offsets
+        .len()
+        .min(track.sample_sizes.len())
+        .min(track.sample_times_ms.len());
+
+    const BATCH_MAX_BYTES: usize = 64 * 1024;
+    let mut batch_buf: Vec<u8> = Vec::with_capacity(BATCH_MAX_BYTES.min(total_bytes as usize));
+    let mut out = String::new();
+    let mut cue_index: usize = 1;
+
+    let mut i = 0usize;
+    while i < sample_count {
+        let first_off = track.sample_offsets[i];
+        let first_len = track.sample_sizes[i] as usize;
+        if first_len < 2 {
+            i += 1;
+            continue;
+        }
+
+        // Coalesce contiguous samples into a single pread64 batch up to BATCH_MAX_BYTES.
+        let mut batch_end_idx = i + 1;
+        let mut batch_len = first_len;
+        let mut cur_end_off = match first_off.checked_add(first_len as u64) {
+            Some(v) => v,
+            None => {
+                return Err(ErrorDto::new(
+                    ErrorCode::ErrMediaMp4ParseFailed,
+                    "tx3g sample offset overflow",
+                ));
+            }
+        };
+
+        while batch_end_idx < sample_count {
+            let next_off = track.sample_offsets[batch_end_idx];
+            let next_len = track.sample_sizes[batch_end_idx] as usize;
+            if next_off != cur_end_off {
+                break;
+            }
+            let new_batch_len = match batch_len.checked_add(next_len) {
+                Some(v) if v <= BATCH_MAX_BYTES => v,
+                _ => break,
+            };
+            cur_end_off = match next_off.checked_add(next_len as u64) {
+                Some(v) => v,
+                None => break,
+            };
+            batch_len = new_batch_len;
+            batch_end_idx += 1;
+        }
+
+        batch_buf.resize(batch_len, 0);
+        read_exact_at(file, first_off, &mut batch_buf)
+            .map_err(|(code, msg)| ErrorDto::new(code, msg))?;
+
+        let mut cursor = 0usize;
+        for idx in i..batch_end_idx {
+            let sz = track.sample_sizes[idx] as usize;
+            let sample = &batch_buf[cursor..cursor + sz];
+            cursor += sz;
+
+            let (start_ms, end_ms) = track.sample_times_ms[idx];
+            if let Some(text) = decode_tx3g_sample_text(sample) {
+                if end_ms > start_ms || !text.is_empty() {
+                    out.push_str(&cue_index.to_string());
+                    out.push('\n');
+                    out.push_str(&format_srt_timestamp(start_ms));
+                    out.push_str(" --> ");
+                    out.push_str(&format_srt_timestamp(end_ms.max(start_ms)));
+                    out.push('\n');
+                    out.push_str(&text);
+                    out.push_str("\n\n");
+                    cue_index += 1;
+                }
+            }
+        }
+
+        i = batch_end_idx;
+    }
+
+    Ok(out.into_bytes())
+}
+
+fn decode_tx3g_sample_text(sample: &[u8]) -> Option<String> {
+    if sample.len() < 2 {
+        return None;
+    }
+    let text_len = u16::from_be_bytes([sample[0], sample[1]]) as usize;
+    if text_len == 0 {
+        return None;
+    }
+    // Strip trailing style boxes (styl, hlit, etc.) by slicing strictly to [2 .. 2 + text_len].
+    let end = 2usize.saturating_add(text_len).min(sample.len());
+    let raw = &sample[2..end];
+    if raw.is_empty() {
+        return None;
+    }
+
+    let decoded = if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let mut units = Vec::with_capacity((raw.len() - 2) / 2);
+        for chunk in raw[2..].chunks_exact(2) {
+            units.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        String::from_utf16_lossy(&units)
+    } else if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let mut units = Vec::with_capacity((raw.len() - 2) / 2);
+        for chunk in raw[2..].chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        String::from_utf16_lossy(&units)
+    } else if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        String::from_utf8_lossy(&raw[3..]).into_owned()
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    };
+
+    let normalized = decoded
+        .trim_end_matches('\0')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn format_srt_timestamp(total_ms: u64) -> String {
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hours = total_mins / 60;
+    format!("{hours:02}:{mins:02}:{secs:02},{ms:03}")
 }
 
 fn parse_moov(payload: &[u8]) -> Result<ParsedMoov, (ErrorCode, String)> {
@@ -852,6 +1035,7 @@ fn parse_trak(payload: &[u8], out: &mut ParsedMoov) -> Result<(), (ErrorCode, St
 
     let mut mdhd_timescale = 0u32;
     let mut mdhd_duration_s = 0.0f64;
+    let mut mdhd_language = String::from("und");
     let mut handler_type: Option<[u8; 4]> = None;
     let mut minf_payload: Option<&[u8]> = None;
 
@@ -859,9 +1043,10 @@ fn parse_trak(payload: &[u8], out: &mut ParsedMoov) -> Result<(), (ErrorCode, St
         let b = item?;
         match &b.box_type {
             b"mdhd" => {
-                let (ts, dur_s) = parse_mdhd(b.payload)?;
+                let (ts, dur_s, lang) = parse_mdhd(b.payload)?;
                 mdhd_timescale = ts;
                 mdhd_duration_s = dur_s;
+                mdhd_language = lang;
             }
             b"hdlr" => {
                 if b.payload.len() < 12 {
@@ -900,6 +1085,11 @@ fn parse_trak(payload: &[u8], out: &mut ParsedMoov) -> Result<(), (ErrorCode, St
 
     let mut seen_stco = false;
     let mut seen_co64 = false;
+    let mut stco_payload: Option<&[u8]> = None;
+    let mut co64_payload: Option<&[u8]> = None;
+    let mut stts_payload: Option<&[u8]> = None;
+    let mut stsc_payload: Option<&[u8]> = None;
+    let mut stsz_payload: Option<&[u8]> = None;
     let mut stsd_payload: Option<&[u8]> = None;
     let mut stts_stats: Option<(f64, bool)> = None; // (nominal_fps, is_vfr)
 
@@ -921,6 +1111,7 @@ fn parse_trak(payload: &[u8], out: &mut ParsedMoov) -> Result<(), (ErrorCode, St
                 }
                 validate_table_box(b.payload, 4, "stco")?;
                 seen_stco = true;
+                stco_payload = Some(b.payload);
             }
             b"co64" => {
                 if seen_stco || seen_co64 {
@@ -931,15 +1122,19 @@ fn parse_trak(payload: &[u8], out: &mut ParsedMoov) -> Result<(), (ErrorCode, St
                 }
                 validate_table_box(b.payload, 8, "co64")?;
                 seen_co64 = true;
+                co64_payload = Some(b.payload);
             }
             b"stts" => {
                 stts_stats = Some(parse_stts(b.payload, mdhd_timescale)?);
+                stts_payload = Some(b.payload);
             }
             b"stsc" => {
                 validate_table_box(b.payload, 12, "stsc")?;
+                stsc_payload = Some(b.payload);
             }
             b"stsz" => {
                 validate_stsz(b.payload)?;
+                stsz_payload = Some(b.payload);
             }
             b"stss" => {
                 validate_table_box(b.payload, 4, "stss")?;
@@ -971,10 +1166,227 @@ fn parse_trak(payload: &[u8], out: &mut ParsedMoov) -> Result<(), (ErrorCode, St
             let codec = parse_audio_stsd(stsd)?;
             out.audio_tracks.push(AudioTrackInfo { track_id, codec });
         }
+        b"sbtl" | b"text" => {
+            if is_tx3g_stsd(stsd)? {
+                if let (Some(stsz), Some(stts), Some(stsc)) =
+                    (stsz_payload, stts_payload, stsc_payload)
+                {
+                    if let Some(track) = parse_tx3g_track(
+                        track_id,
+                        mdhd_language,
+                        mdhd_timescale,
+                        stsz,
+                        stts,
+                        stsc,
+                        stco_payload,
+                        co64_payload,
+                    )? {
+                        out.tx3g_tracks.push(track);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 
     Ok(())
+}
+
+fn is_tx3g_stsd(payload: &[u8]) -> Result<bool, (ErrorCode, String)> {
+    let entry_count = validate_stsd_header(payload)?;
+    if entry_count == 0 {
+        return Ok(false);
+    }
+    for item in BoxIter::new(&payload[8..]) {
+        let entry = item?;
+        if &entry.box_type == b"tx3g" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_tx3g_track(
+    track_id: u32,
+    language: String,
+    timescale: u32,
+    stsz_payload: &[u8],
+    stts_payload: &[u8],
+    stsc_payload: &[u8],
+    stco_payload: Option<&[u8]>,
+    co64_payload: Option<&[u8]>,
+) -> Result<Option<Mp4Tx3gTrackInfo>, (ErrorCode, String)> {
+    const MAX_TX3G_SAMPLES: usize = 1_000_000;
+
+    // 1. Parse stsz
+    let default_sample_size =
+        u32::from_be_bytes([stsz_payload[4], stsz_payload[5], stsz_payload[6], stsz_payload[7]]);
+    let sample_count =
+        u32::from_be_bytes([stsz_payload[8], stsz_payload[9], stsz_payload[10], stsz_payload[11]])
+            as usize;
+    if sample_count > MAX_TX3G_SAMPLES {
+        return Err((
+            ErrorCode::ErrMediaMp4ParseFailed,
+            format!("tx3g sample_count {} exceeds limit", sample_count),
+        ));
+    }
+    let mut sample_sizes = Vec::with_capacity(sample_count);
+    if default_sample_size > 0 {
+        sample_sizes.resize(sample_count, default_sample_size);
+    } else {
+        for i in 0..sample_count {
+            let off = 12 + i * 4;
+            sample_sizes.push(u32::from_be_bytes([
+                stsz_payload[off],
+                stsz_payload[off + 1],
+                stsz_payload[off + 2],
+                stsz_payload[off + 3],
+            ]));
+        }
+    }
+
+    // 2. Parse chunk offsets from stco or co64
+    let chunk_offsets: Vec<u64> = if let Some(stco) = stco_payload {
+        let count = validate_table_box(stco, 4, "stco")?;
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 8 + i * 4;
+            offsets.push(u32::from_be_bytes([
+                stco[off],
+                stco[off + 1],
+                stco[off + 2],
+                stco[off + 3],
+            ]) as u64);
+        }
+        offsets
+    } else if let Some(co64) = co64_payload {
+        let count = validate_table_box(co64, 8, "co64")?;
+        let mut offsets = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 8 + i * 8;
+            offsets.push(u64::from_be_bytes([
+                co64[off],
+                co64[off + 1],
+                co64[off + 2],
+                co64[off + 3],
+                co64[off + 4],
+                co64[off + 5],
+                co64[off + 6],
+                co64[off + 7],
+            ]));
+        }
+        offsets
+    } else {
+        return Ok(None);
+    };
+
+    // 3. Parse stsc (first_chunk, samples_per_chunk)
+    let stsc_count = validate_table_box(stsc_payload, 12, "stsc")?;
+    let mut stsc_entries: Vec<(u32, u32)> = Vec::with_capacity(stsc_count);
+    for i in 0..stsc_count {
+        let off = 8 + i * 12;
+        let first_chunk = u32::from_be_bytes([
+            stsc_payload[off],
+            stsc_payload[off + 1],
+            stsc_payload[off + 2],
+            stsc_payload[off + 3],
+        ]);
+        let samples_per_chunk = u32::from_be_bytes([
+            stsc_payload[off + 4],
+            stsc_payload[off + 5],
+            stsc_payload[off + 6],
+            stsc_payload[off + 7],
+        ]);
+        stsc_entries.push((first_chunk, samples_per_chunk));
+    }
+
+    // 4. Resolve sample file offsets from stsc + stco/co64 + stsz
+    let mut sample_offsets = Vec::with_capacity(sample_sizes.len());
+    let mut sample_idx = 0usize;
+    let mut stsc_idx = 0usize;
+    for (ci, &chunk_off) in chunk_offsets.iter().enumerate() {
+        if sample_idx >= sample_sizes.len() {
+            break;
+        }
+        let chunk_num = (ci + 1) as u32;
+        while stsc_idx + 1 < stsc_entries.len() && stsc_entries[stsc_idx + 1].0 <= chunk_num {
+            stsc_idx += 1;
+        }
+        let samples_per_chunk = match stsc_entries.get(stsc_idx) {
+            Some(&(first, spc)) if first <= chunk_num => spc,
+            _ => continue,
+        };
+        let mut cur_off = chunk_off;
+        for _ in 0..samples_per_chunk {
+            if sample_idx >= sample_sizes.len() {
+                break;
+            }
+            sample_offsets.push(cur_off);
+            cur_off = cur_off
+                .checked_add(u64::from(sample_sizes[sample_idx]))
+                .ok_or_else(|| {
+                    (
+                        ErrorCode::ErrMediaMp4ParseFailed,
+                        "tx3g sample offset overflow".to_string(),
+                    )
+                })?;
+            sample_idx += 1;
+        }
+    }
+
+    // 5. Parse stts into (start_ms, end_ms) per sample
+    let stts_count = validate_table_box(stts_payload, 8, "stts")?;
+    let mut sample_times_ms = Vec::with_capacity(sample_offsets.len());
+    let mut cur_ticks: u64 = 0;
+    'outer: for i in 0..stts_count {
+        let off = 8 + i * 8;
+        let run_count = u32::from_be_bytes([
+            stts_payload[off],
+            stts_payload[off + 1],
+            stts_payload[off + 2],
+            stts_payload[off + 3],
+        ]);
+        let delta = u32::from_be_bytes([
+            stts_payload[off + 4],
+            stts_payload[off + 5],
+            stts_payload[off + 6],
+            stts_payload[off + 7],
+        ]);
+        for _ in 0..run_count {
+            if sample_times_ms.len() >= sample_offsets.len() {
+                break 'outer;
+            }
+            let start_ms = if timescale > 0 {
+                ((cur_ticks as u128 * 1000) / timescale as u128) as u64
+            } else {
+                0
+            };
+            cur_ticks = cur_ticks.saturating_add(u64::from(delta));
+            let end_ms = if timescale > 0 {
+                ((cur_ticks as u128 * 1000) / timescale as u128) as u64
+            } else {
+                0
+            };
+            sample_times_ms.push((start_ms, end_ms));
+        }
+    }
+
+    let aligned_len = sample_offsets
+        .len()
+        .min(sample_sizes.len())
+        .min(sample_times_ms.len());
+    sample_offsets.truncate(aligned_len);
+    sample_sizes.truncate(aligned_len);
+    sample_times_ms.truncate(aligned_len);
+
+    Ok(Some(Mp4Tx3gTrackInfo {
+        track_id,
+        language,
+        sample_offsets,
+        sample_sizes,
+        sample_times_ms,
+    }))
 }
 
 fn parse_tkhd_track_id(payload: &[u8]) -> Result<u32, (ErrorCode, String)> {
@@ -1013,7 +1425,26 @@ fn parse_tkhd_track_id(payload: &[u8]) -> Result<u32, (ErrorCode, String)> {
     }
 }
 
-fn parse_mdhd(payload: &[u8]) -> Result<(u32, f64), (ErrorCode, String)> {
+fn decode_mdhd_language(lang_raw: u16) -> String {
+    let c1 = ((lang_raw >> 10) & 0x1F) as u8;
+    let c2 = ((lang_raw >> 5) & 0x1F) as u8;
+    let c3 = (lang_raw & 0x1F) as u8;
+    if c1 == 0 && c2 == 0 && c3 == 0 {
+        return "und".to_string();
+    }
+    let mut out = String::with_capacity(3);
+    for c in [c1, c2, c3] {
+        let ch = c.wrapping_add(0x60);
+        if (b'a'..=b'z').contains(&ch) {
+            out.push(ch as char);
+        } else {
+            out.push('u');
+        }
+    }
+    out
+}
+
+fn parse_mdhd(payload: &[u8]) -> Result<(u32, f64, String), (ErrorCode, String)> {
     if payload.len() < 4 {
         return Err((
             ErrorCode::ErrMediaMp4ParseFailed,
@@ -1021,7 +1452,7 @@ fn parse_mdhd(payload: &[u8]) -> Result<(u32, f64), (ErrorCode, String)> {
         ));
     }
     let version = payload[0];
-    let (ts, dur) = if version == 0 {
+    let (ts, dur, lang) = if version == 0 {
         if payload.len() < 20 {
             return Err((
                 ErrorCode::ErrMediaMp4ParseFailed,
@@ -1030,7 +1461,12 @@ fn parse_mdhd(payload: &[u8]) -> Result<(u32, f64), (ErrorCode, String)> {
         }
         let ts = u32::from_be_bytes([payload[12], payload[13], payload[14], payload[15]]);
         let dur = u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]) as u64;
-        (ts, dur)
+        let lang = if payload.len() >= 22 {
+            decode_mdhd_language(u16::from_be_bytes([payload[20], payload[21]]))
+        } else {
+            "und".to_string()
+        };
+        (ts, dur, lang)
     } else if version == 1 {
         if payload.len() < 32 {
             return Err((
@@ -1043,7 +1479,12 @@ fn parse_mdhd(payload: &[u8]) -> Result<(u32, f64), (ErrorCode, String)> {
             payload[24], payload[25], payload[26], payload[27], payload[28], payload[29],
             payload[30], payload[31],
         ]);
-        (ts, dur)
+        let lang = if payload.len() >= 34 {
+            decode_mdhd_language(u16::from_be_bytes([payload[32], payload[33]]))
+        } else {
+            "und".to_string()
+        };
+        (ts, dur, lang)
     } else {
         return Err((
             ErrorCode::ErrMediaMp4ParseFailed,
@@ -1052,7 +1493,7 @@ fn parse_mdhd(payload: &[u8]) -> Result<(u32, f64), (ErrorCode, String)> {
     };
 
     let dur_s = if ts == 0 { 0.0 } else { dur as f64 / ts as f64 };
-    Ok((ts, dur_s))
+    Ok((ts, dur_s, lang))
 }
 
 fn validate_table_box(
@@ -1966,5 +2407,259 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == WarnCode::WarnMediaHighProfileOrFps.as_str()));
+    }
+
+    fn encode_mdhd_lang(lang: &[u8; 3]) -> u16 {
+        let c1 = u16::from(lang[0].wrapping_sub(0x60) & 0x1F);
+        let c2 = u16::from(lang[1].wrapping_sub(0x60) & 0x1F);
+        let c3 = u16::from(lang[2].wrapping_sub(0x60) & 0x1F);
+        (c1 << 10) | (c2 << 5) | c3
+    }
+
+    fn make_mdhd_with_lang(timescale: u32, duration: u32, lang: &[u8; 3]) -> Vec<u8> {
+        let mut p = vec![0u8; 20];
+        p[8..12].copy_from_slice(&timescale.to_be_bytes());
+        p[12..16].copy_from_slice(&duration.to_be_bytes());
+        p[16..18].copy_from_slice(&encode_mdhd_lang(lang).to_be_bytes());
+        make_full_box(b"mdhd", 0, 0, &p)
+    }
+
+    fn make_video_trak_stts(
+        track_id: u32,
+        timescale: u32,
+        stts_entries: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let mut sample_entry_payload = vec![0u8; 78];
+        sample_entry_payload.extend_from_slice(&make_avcc(77, 40, None));
+        let sample_entry = make_box(b"avc1", &sample_entry_payload);
+
+        let mut stsd_p = Vec::new();
+        stsd_p.extend_from_slice(&1u32.to_be_bytes());
+        stsd_p.extend_from_slice(&sample_entry);
+        let stsd = make_full_box(b"stsd", 0, 0, &stsd_p);
+
+        let mut stts_p = Vec::new();
+        stts_p.extend_from_slice(&(stts_entries.len() as u32).to_be_bytes());
+        let mut total_dur = 0u32;
+        for &(count, delta) in stts_entries {
+            stts_p.extend_from_slice(&count.to_be_bytes());
+            stts_p.extend_from_slice(&delta.to_be_bytes());
+            total_dur = total_dur.saturating_add(count.saturating_mul(delta));
+        }
+        let stts = make_full_box(b"stts", 0, 0, &stts_p);
+
+        let mut stco_p = Vec::new();
+        stco_p.extend_from_slice(&1u32.to_be_bytes());
+        stco_p.extend_from_slice(&1000u32.to_be_bytes());
+        let stco = make_full_box(b"stco", 0, 0, &stco_p);
+
+        let mut stbl_p = Vec::new();
+        stbl_p.extend_from_slice(&stsd);
+        stbl_p.extend_from_slice(&stts);
+        stbl_p.extend_from_slice(&stco);
+        let stbl = make_box(b"stbl", &stbl_p);
+        let minf = make_box(b"minf", &stbl);
+
+        let mut mdia_p = Vec::new();
+        mdia_p.extend_from_slice(&make_mdhd(timescale, total_dur));
+        mdia_p.extend_from_slice(&make_hdlr(b"vide"));
+        mdia_p.extend_from_slice(&minf);
+        let mdia = make_box(b"mdia", &mdia_p);
+
+        let mut trak_p = Vec::new();
+        trak_p.extend_from_slice(&make_tkhd(track_id));
+        trak_p.extend_from_slice(&mdia);
+        make_box(b"trak", &trak_p)
+    }
+
+    fn make_tx3g_trak(
+        track_id: u32,
+        lang: &[u8; 3],
+        timescale: u32,
+        sample_offset: u32,
+        sample_sizes: &[u32],
+        stts_entries: &[(u32, u32)],
+    ) -> Vec<u8> {
+        let entry = make_box(b"tx3g", &[0u8; 24]);
+        let mut stsd_p = Vec::new();
+        stsd_p.extend_from_slice(&1u32.to_be_bytes());
+        stsd_p.extend_from_slice(&entry);
+        let stsd = make_full_box(b"stsd", 0, 0, &stsd_p);
+
+        let mut stts_p = Vec::new();
+        stts_p.extend_from_slice(&(stts_entries.len() as u32).to_be_bytes());
+        let mut total_dur = 0u32;
+        for &(count, delta) in stts_entries {
+            stts_p.extend_from_slice(&count.to_be_bytes());
+            stts_p.extend_from_slice(&delta.to_be_bytes());
+            total_dur = total_dur.saturating_add(count.saturating_mul(delta));
+        }
+        let stts = make_full_box(b"stts", 0, 0, &stts_p);
+
+        let mut stsc_p = Vec::new();
+        stsc_p.extend_from_slice(&1u32.to_be_bytes());
+        stsc_p.extend_from_slice(&1u32.to_be_bytes()); // first_chunk = 1
+        stsc_p.extend_from_slice(&(sample_sizes.len() as u32).to_be_bytes()); // samples_per_chunk
+        stsc_p.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index = 1
+        let stsc = make_full_box(b"stsc", 0, 0, &stsc_p);
+
+        let mut stsz_p = Vec::new();
+        stsz_p.extend_from_slice(&0u32.to_be_bytes()); // default sample_size = 0
+        stsz_p.extend_from_slice(&(sample_sizes.len() as u32).to_be_bytes());
+        for &sz in sample_sizes {
+            stsz_p.extend_from_slice(&sz.to_be_bytes());
+        }
+        let stsz = make_full_box(b"stsz", 0, 0, &stsz_p);
+
+        let mut stco_p = Vec::new();
+        stco_p.extend_from_slice(&1u32.to_be_bytes());
+        stco_p.extend_from_slice(&sample_offset.to_be_bytes());
+        let stco = make_full_box(b"stco", 0, 0, &stco_p);
+
+        let mut stbl_p = Vec::new();
+        stbl_p.extend_from_slice(&stsd);
+        stbl_p.extend_from_slice(&stts);
+        stbl_p.extend_from_slice(&stsc);
+        stbl_p.extend_from_slice(&stsz);
+        stbl_p.extend_from_slice(&stco);
+        let stbl = make_box(b"stbl", &stbl_p);
+        let minf = make_box(b"minf", &stbl);
+
+        let mut mdia_p = Vec::new();
+        mdia_p.extend_from_slice(&make_mdhd_with_lang(timescale, total_dur, lang));
+        mdia_p.extend_from_slice(&make_hdlr(b"sbtl"));
+        mdia_p.extend_from_slice(&minf);
+        let mdia = make_box(b"mdia", &mdia_p);
+
+        let mut trak_p = Vec::new();
+        trak_p.extend_from_slice(&make_tkhd(track_id));
+        trak_p.extend_from_slice(&mdia);
+        make_box(b"trak", &trak_p)
+    }
+
+    fn make_tx3g_sample(text: &[u8], trailing_boxes: &[u8]) -> Vec<u8> {
+        let mut s = Vec::with_capacity(2 + text.len() + trailing_boxes.len());
+        s.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        s.extend_from_slice(text);
+        s.extend_from_slice(trailing_boxes);
+        s
+    }
+
+    #[test]
+    fn populates_nominal_fps_milli_and_is_vfr_cbr_vs_vfr() {
+        // CBR 23.976 fps (24000 / 1001)
+        let mut moov_cbr = make_mvhd(1000, 10_000);
+        moov_cbr.extend_from_slice(&make_video_trak_stts(1, 24_000, &[(240, 1001)]));
+        let cbr = inspect_bytes(&make_mp4(&moov_cbr, &[0u8; 16])).unwrap();
+        assert_eq!(cbr.nominal_fps_milli, Some(23_976));
+        assert!(!cbr.is_vfr);
+
+        // VFR with differing deltas (1000 and 2000)
+        let mut moov_vfr = make_mvhd(1000, 10_000);
+        moov_vfr.extend_from_slice(&make_video_trak_stts(1, 24_000, &[(10, 1000), (10, 2000)]));
+        let vfr = inspect_bytes(&make_mp4(&moov_vfr, &[0u8; 16])).unwrap();
+        assert_eq!(vfr.nominal_fps_milli, Some(16_000));
+        assert!(vfr.is_vfr);
+    }
+
+    #[test]
+    fn detects_tx3g_tracks_selects_spanish_and_extracts_srt_stripping_style_boxes() {
+        let ftyp = make_ftyp(b"isom");
+        let styl_box = make_box(b"styl", &[0, 1, 0, 0, 0, 4, 0, 1, 1, 12, 255, 255, 255, 255]);
+        let eng_s1 = make_tx3g_sample(b"Hello", &styl_box);
+        let spa_s1 = make_tx3g_sample("Hola mundo".as_bytes(), &styl_box);
+        let spa_empty = make_tx3g_sample(b"", &[]);
+        // UTF-16 BE BOM sample: "¡Adiós!"
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for unit in "¡Adiós!".encode_utf16() {
+            utf16_be.extend_from_slice(&unit.to_be_bytes());
+        }
+        let spa_s3 = make_tx3g_sample(&utf16_be, &styl_box);
+
+        let mut mdat_payload = Vec::new();
+        let eng_off_rel = mdat_payload.len();
+        mdat_payload.extend_from_slice(&eng_s1);
+        let spa_off_rel = mdat_payload.len();
+        mdat_payload.extend_from_slice(&spa_s1);
+        mdat_payload.extend_from_slice(&spa_empty);
+        let spa_s3_len = spa_s3.len() as u32;
+        mdat_payload.extend_from_slice(&spa_s3);
+
+        // First pass to compute exact moov length and absolute mdat payload start.
+        let mut moov_dummy = make_mvhd(1000, 10_000);
+        moov_dummy.extend_from_slice(&make_video_trak_stts(1, 24_000, &[(24, 1000)]));
+        moov_dummy.extend_from_slice(&make_tx3g_trak(
+            2,
+            b"eng",
+            1000,
+            0,
+            &[eng_s1.len() as u32],
+            &[(1, 2000)],
+        ));
+        moov_dummy.extend_from_slice(&make_tx3g_trak(
+            3,
+            b"spa",
+            1000,
+            0,
+            &[spa_s1.len() as u32, spa_empty.len() as u32, spa_s3_len],
+            &[(1, 2000), (1, 1000), (1, 2500)],
+        ));
+        let mdat_payload_start = (ftyp.len() + 8 + moov_dummy.len() + 8) as u32;
+
+        let mut moov = make_mvhd(1000, 10_000);
+        moov.extend_from_slice(&make_video_trak_stts(1, 24_000, &[(24, 1000)]));
+        moov.extend_from_slice(&make_tx3g_trak(
+            2,
+            b"eng",
+            1000,
+            mdat_payload_start + eng_off_rel as u32,
+            &[eng_s1.len() as u32],
+            &[(1, 2000)],
+        ));
+        moov.extend_from_slice(&make_tx3g_trak(
+            3,
+            b"spa",
+            1000,
+            mdat_payload_start + spa_off_rel as u32,
+            &[spa_s1.len() as u32, spa_empty.len() as u32, spa_s3_len],
+            &[(1, 2000), (1, 1000), (1, 2500)],
+        ));
+
+        let mp4 = make_mp4(&moov, &mdat_payload);
+        let mut tmp = NamedTempFile::new().unwrap();
+        tmp.write_all(&mp4).unwrap();
+        tmp.flush().unwrap();
+
+        let inspection = inspect_mp4(tmp.as_file(), mp4.len() as u64, "subs.mp4").unwrap();
+        assert_eq!(inspection.tx3g_tracks.len(), 2);
+        assert_eq!(inspection.tx3g_tracks[0].language, "eng");
+        assert_eq!(inspection.tx3g_tracks[1].language, "spa");
+
+        let preferred = select_preferred_tx3g_track(&inspection.tx3g_tracks).unwrap();
+        assert_eq!(preferred.track_id, 3);
+        assert_eq!(preferred.language, "spa");
+
+        let srt_bytes = extract_tx3g_track_as_srt(tmp.as_file(), preferred).unwrap();
+        assert!(!srt_bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
+        let srt = String::from_utf8(srt_bytes).unwrap();
+        assert_eq!(
+            srt,
+            "1\n00:00:00,000 --> 00:00:02,000\nHola mundo\n\n2\n00:00:03,000 --> 00:00:05,500\n¡Adiós!\n\n"
+        );
+        assert!(!srt.contains("styl"));
+    }
+
+    #[test]
+    fn extract_tx3g_rejects_over_10mb_before_allocating() {
+        let tmp = NamedTempFile::new().unwrap();
+        let track = Mp4Tx3gTrackInfo {
+            track_id: 2,
+            language: "spa".to_string(),
+            sample_offsets: vec![0, 1],
+            sample_sizes: vec![MAX_SUBTITLE_BYTES as u32, 1],
+            sample_times_ms: vec![(0, 1000), (1000, 2000)],
+        };
+        let err = extract_tx3g_track_as_srt(tmp.as_file(), &track).unwrap_err();
+        assert_eq!(err.code, ErrorCode::ErrSubTooLarge.as_str());
     }
 }

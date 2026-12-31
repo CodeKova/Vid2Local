@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub const INDEX_SESSION_PLACEHOLDER: &str = "/*__VID2LOCAL_SESSION_JSON__*/null";
 pub const MAX_MOOV_BYTES: u64 = 33_554_432;
+pub const MAX_SUBTITLE_BYTES: usize = 10_485_760;
 pub const MAX_TELEMETRY_BODY_BYTES: usize = 16_384;
 pub const MAX_MEDIA_CONNS: usize = 8;
 pub const CHUNK_SIZE_BYTES: usize = 262_144;
@@ -29,6 +30,14 @@ pub enum ErrorCode {
     ErrMediaVideoCodecUnsupported,
     #[serde(rename = "ERR_MEDIA_AUDIO_CODEC_UNSUPPORTED")]
     ErrMediaAudioCodecUnsupported,
+    #[serde(rename = "ERR_SUB_TOO_LARGE")]
+    ErrSubTooLarge,
+    #[serde(rename = "ERR_SUB_ENCODING_FALLBACK")]
+    ErrSubEncodingFallback,
+    #[serde(rename = "ERR_SUB_PARSE_EMPTY")]
+    ErrSubParseEmpty,
+    #[serde(rename = "ERR_SUB_IMAGE_FORMAT_UNSUPPORTED")]
+    ErrSubImageFormatUnsupported,
     #[serde(rename = "ERR_HTTP_PORT_EXHAUSTED")]
     ErrHttpPortExhausted,
     #[serde(rename = "ERR_HTTP_MAX_CONNS")]
@@ -48,6 +57,10 @@ impl ErrorCode {
             Self::ErrMediaMp4ParseFailed => "ERR_MEDIA_MP4_PARSE_FAILED",
             Self::ErrMediaVideoCodecUnsupported => "ERR_MEDIA_VIDEO_CODEC_UNSUPPORTED",
             Self::ErrMediaAudioCodecUnsupported => "ERR_MEDIA_AUDIO_CODEC_UNSUPPORTED",
+            Self::ErrSubTooLarge => "ERR_SUB_TOO_LARGE",
+            Self::ErrSubEncodingFallback => "ERR_SUB_ENCODING_FALLBACK",
+            Self::ErrSubParseEmpty => "ERR_SUB_PARSE_EMPTY",
+            Self::ErrSubImageFormatUnsupported => "ERR_SUB_IMAGE_FORMAT_UNSUPPORTED",
             Self::ErrHttpPortExhausted => "ERR_HTTP_PORT_EXHAUSTED",
             Self::ErrHttpMaxConns => "ERR_HTTP_MAX_CONNS",
             Self::ClientSeekAbort => "CLIENT_SEEK_ABORT",
@@ -66,6 +79,8 @@ impl fmt::Display for ErrorCode {
 pub enum WarnCode {
     #[serde(rename = "WARN_SUB_IGNORED_IN_ACTIVE")]
     WarnSubIgnoredInActive,
+    #[serde(rename = "WARN_SUB_MICRODVD_FPS_FALLBACK")]
+    WarnSubMicrodvdFpsFallback,
     #[serde(rename = "WARN_MEDIA_HIGH_PROFILE_OR_FPS")]
     WarnMediaHighProfileOrFps,
     #[serde(rename = "WARN_PENDING_CAPABILITY_PROBE")]
@@ -76,6 +91,7 @@ impl WarnCode {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::WarnSubIgnoredInActive => "WARN_SUB_IGNORED_IN_ACTIVE",
+            Self::WarnSubMicrodvdFpsFallback => "WARN_SUB_MICRODVD_FPS_FALLBACK",
             Self::WarnMediaHighProfileOrFps => "WARN_MEDIA_HIGH_PROFILE_OR_FPS",
             Self::WarnPendingCapabilityProbe => "WARN_PENDING_CAPABILITY_PROBE",
         }
@@ -479,6 +495,77 @@ impl VirtualFileLayout {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitleCue {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleDocument {
+    pub cues: Vec<SubtitleCue>,
+    pub json_bytes: Vec<u8>,
+}
+
+impl SubtitleDocument {
+    pub fn new(cues: Vec<SubtitleCue>) -> Self {
+        let compact: Vec<(u64, u64, &str)> = cues
+            .iter()
+            .map(|c| (c.start_ms, c.end_ms, c.text.as_str()))
+            .collect();
+        let payload = serde_json::json!({ "cues": compact });
+        let json_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"cues\":[]}".to_vec());
+        Self { cues, json_bytes }
+    }
+
+    pub fn to_json_bytes(&self) -> &[u8] {
+        &self.json_bytes
+    }
+
+    pub fn to_vtt_bytes(&self, offset_ms: i64) -> Vec<u8> {
+        let mut out = String::from("WEBVTT\n\n");
+        for cue in &self.cues {
+            let start = shift_ms_saturating(cue.start_ms, offset_ms);
+            let end = shift_ms_saturating(cue.end_ms, offset_ms).max(start);
+            out.push_str(&format_vtt_timestamp(start));
+            out.push_str(" --> ");
+            out.push_str(&format_vtt_timestamp(end));
+            out.push('\n');
+            out.push_str(&cue.text);
+            out.push_str("\n\n");
+        }
+        out.into_bytes()
+    }
+}
+
+fn shift_ms_saturating(base_ms: u64, offset_ms: i64) -> u64 {
+    if offset_ms >= 0 {
+        base_ms.saturating_add(offset_ms as u64)
+    } else {
+        base_ms.saturating_sub(offset_ms.unsigned_abs())
+    }
+}
+
+fn format_vtt_timestamp(total_ms: u64) -> String {
+    let ms = total_ms % 1000;
+    let total_secs = total_ms / 1000;
+    let secs = total_secs % 60;
+    let total_mins = total_secs / 60;
+    let mins = total_mins % 60;
+    let hours = total_mins / 60;
+    format!("{hours:02}:{mins:02}:{secs:02}.{ms:03}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mp4Tx3gTrackInfo {
+    pub track_id: u32,
+    pub language: String,
+    pub sample_offsets: Vec<u64>,
+    pub sample_sizes: Vec<u32>,
+    pub sample_times_ms: Vec<(u64, u64)>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
     pub session_id: String,
@@ -493,6 +580,7 @@ pub struct ActiveSession {
     pub needs_eac3_check: bool,
     pub needs_hevc_check: bool,
     pub needs_vp9_check: bool,
+    pub subtitles: Option<Arc<SubtitleDocument>>,
 }
 
 impl ActiveSession {
@@ -503,8 +591,14 @@ impl ActiveSession {
             session_id: Some(self.session_id.clone()),
             mode: Some(self.layout.mode.as_str().to_string()),
             video_url: Some(format!("/media/{}/video.mp4", self.session_id)),
-            subs_json_url: None,
-            subs_vtt_url: None,
+            subs_json_url: self
+                .subtitles
+                .as_ref()
+                .map(|_| format!("/media/{}/subs.json", self.session_id)),
+            subs_vtt_url: self
+                .subtitles
+                .as_ref()
+                .map(|_| format!("/media/{}/subs.vtt", self.session_id)),
             codec_summary: Some(self.codec_summary.clone()),
             warnings: self.warnings.clone(),
             error: self.error.clone(),
@@ -534,6 +628,9 @@ pub struct MediaInspection {
     pub needs_hevc_check: bool,
     pub needs_vp9_check: bool,
     pub pending_probe_reason: Option<String>,
+    pub nominal_fps_milli: Option<u32>,
+    pub is_vfr: bool,
+    pub tx3g_tracks: Vec<Mp4Tx3gTrackInfo>,
 }
 
 pub trait ServerControlPort: Send + Sync {

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::types::{ErrorCode, WarnCode, WarningDto, CHUNK_POOL_SLOTS, CHUNK_SIZE_BYTES};
+use crate::types::{ErrorCode, WarningDto, CHUNK_POOL_SLOTS, CHUNK_SIZE_BYTES};
 
 const ERRNO_EBADF: i32 = 9;
 const ERRNO_EACCES: i32 = 13;
@@ -14,8 +14,7 @@ const ERRNO_EACCES: i32 = 13;
 #[derive(Debug)]
 pub struct OwnedSafPair {
     video_fd: Option<OwnedFd>,
-    _sub_fd: Option<OwnedFd>,
-    sub_ignored_warning: Option<WarningDto>,
+    sub_fd: Option<OwnedFd>,
     duplicate_fd: bool,
 }
 
@@ -35,40 +34,24 @@ impl OwnedSafPair {
         } else {
             None
         };
-        let sub_ignored_warning = if video.is_some() && sub.is_some() {
-            Some(WarningDto::new(
-                WarnCode::WarnSubIgnoredInActive,
-                "Subtitles are ignored in Active Increment",
-            ))
-        } else {
-            None
-        };
         Self {
             video_fd: video,
-            _sub_fd: sub,
-            sub_ignored_warning,
+            sub_fd: sub,
             duplicate_fd,
         }
     }
 
-    pub fn sub_ignored_warning(&self) -> Option<&WarningDto> {
-        self.sub_ignored_warning.as_ref()
-    }
-
-    pub fn into_validated_video_file(
+    pub fn into_validated_files(
         self,
-    ) -> Result<(Arc<File>, u64, Vec<WarningDto>), (ErrorCode, String)> {
+    ) -> Result<(Arc<File>, u64, Option<Arc<File>>, Vec<WarningDto>), (ErrorCode, String)> {
         let Self {
             video_fd,
-            _sub_fd,
-            sub_ignored_warning,
+            sub_fd,
             duplicate_fd,
         } = self;
 
-        // Explicitly close any detached subtitle fd immediately during validation.
-        drop(_sub_fd);
-
         if duplicate_fd {
+            drop(sub_fd);
             return Err((
                 ErrorCode::ErrSafFdNotRegular,
                 "videoFd and subFd must not be identical".to_string(),
@@ -76,6 +59,7 @@ impl OwnedSafPair {
         }
 
         let Some(owned) = video_fd else {
+            drop(sub_fd);
             return Err((
                 ErrorCode::ErrSafFdNotRegular,
                 "videoFd is negative/invalid".to_string(),
@@ -119,11 +103,16 @@ impl OwnedSafPair {
             ));
         }
 
-        let mut warnings = Vec::new();
-        if let Some(w) = sub_ignored_warning {
-            warnings.push(w);
-        }
-        Ok((Arc::new(file), size, warnings))
+        let sub_file = sub_fd.map(|owned_sub| Arc::new(File::from(owned_sub)));
+        Ok((Arc::new(file), size, sub_file, Vec::new()))
+    }
+
+    pub fn into_validated_video_file(
+        self,
+    ) -> Result<(Arc<File>, u64, Vec<WarningDto>), (ErrorCode, String)> {
+        let (video_file, size, sub_file, warnings) = self.into_validated_files()?;
+        drop(sub_file);
+        Ok((video_file, size, warnings))
     }
 }
 
@@ -310,7 +299,6 @@ mod tests {
         assert!(fd_is_open(sub_raw));
 
         let pair = OwnedSafPair::adopt(-1, sub_raw);
-        assert!(pair.sub_ignored_warning().is_none());
 
         let err = pair
             .into_validated_video_file()
@@ -327,7 +315,6 @@ mod tests {
         assert!(fd_is_open(raw));
 
         let pair = OwnedSafPair::adopt(raw, raw);
-        assert!(pair.sub_ignored_warning().is_none());
 
         let err = pair
             .into_validated_video_file()
@@ -385,20 +372,22 @@ mod tests {
     }
 
     #[test]
-    fn distinct_valid_sub_fd_emits_warning_and_closes_sub_fd() {
+    fn distinct_valid_sub_fd_is_returned_without_ignored_warning() {
         let video = make_temp_file(b"ftypisom");
         let sub = make_temp_file(b"1\n00:00:00,000 --> 00:00:01,000\nHola\n");
         let video_raw = video.reopen().expect("reopen video").into_raw_fd();
         let sub_raw = sub.reopen().expect("reopen sub").into_raw_fd();
 
-        let (file, size, warnings) = OwnedSafPair::adopt(video_raw, sub_raw)
-            .into_validated_video_file()
+        let (file, size, sub_file, warnings) = OwnedSafPair::adopt(video_raw, sub_raw)
+            .into_validated_files()
             .expect("valid video fd with distinct sub_fd must succeed");
 
         assert_eq!(size, 8);
-        assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].code, WarnCode::WarnSubIgnoredInActive.as_str());
-        assert!(!fd_is_open(sub_raw), "sub_fd must be closed during Active Increment");
+        assert!(warnings.is_empty(), "expected no WARN_SUB_IGNORED_IN_ACTIVE warning");
+        let sf = sub_file.expect("sub_file must be returned");
+        assert!(fd_is_open(sf.as_raw_fd()));
+        drop(sf);
+        assert!(!fd_is_open(sub_raw), "sub_fd must close when dropped");
         assert!(fd_is_open(file.as_raw_fd()));
     }
 

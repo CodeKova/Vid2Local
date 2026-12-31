@@ -850,6 +850,9 @@ mod tests {
             needs_hevc_check: false,
             needs_vp9_check: false,
             pending_probe_reason: None,
+            nominal_fps_milli: None,
+            is_vfr: false,
+            tx3g_tracks: Vec::new(),
         }
     }
 

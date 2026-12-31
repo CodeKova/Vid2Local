@@ -42,6 +42,11 @@ class LanStreamServiceController(
     private val stopSelfAction: () -> Unit,
     private val pollLastHttpActivityEpochMs: () -> Long = {
         LanStreamBridge.parseLastHttpActivityEpochMs(engine.pollTelemetrySnapshot(0L))
+    },
+    private val closeRawFd: (Int) -> Unit = { fd ->
+        if (fd >= 0) {
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+        }
     }
 ) {
     @Volatile
@@ -79,12 +84,20 @@ class LanStreamServiceController(
     }
 
     /**
-     * Transfers ownership of [videoPfd] to the native engine only after verifying
-     * that the engine is initialized. Any early return or failure before `detachFd()`
-     * succeeds closes [videoPfd] so no file descriptor leaks.
+     * Transfers ownership of [videoPfd] (and optional [subPfd]) to the native engine
+     * only after verifying that the engine is initialized. Any early return or failure
+     * closes un-detached PFDs, and if `videoPfd.detachFd()` succeeded before a later
+     * failure (`subPfd.detachFd()` or `engine.loadMedia(...)` throwing), the detached
+     * raw FDs are closed explicitly via [closeRawFd] so no file descriptor leaks.
      */
-    fun loadMedia(videoPfd: DetachableFd?, fileName: String): String {
+    fun loadMedia(
+        videoPfd: DetachableFd?,
+        fileName: String,
+        subPfd: DetachableFd? = null,
+        subFileName: String? = null
+    ): String {
         if (videoPfd == null) {
+            subPfd?.let(::safeClose)
             return errorJson(
                 LanStreamConstants.ERR_SAF_OPEN_FAILED,
                 "Video ParcelFileDescriptor is null"
@@ -93,25 +106,47 @@ class LanStreamServiceController(
 
         if (!isEngineInitialized()) {
             safeClose(videoPfd)
+            subPfd?.let(::safeClose)
             return errorJson(
                 LanStreamConstants.ERR_INTERNAL,
                 "Native engine is not initialized"
             )
         }
 
-        var detached = false
+        var videoDetached = false
+        var subDetached = false
+        var videoFd = -1
+        var subFd = -1
+        var transferredToNative = false
         return try {
-            val fd = videoPfd.detachFd()
-            detached = true
-            val resultJson = engine.loadMedia(fd, fileName, -1, null)
+            videoFd = videoPfd.detachFd()
+            videoDetached = true
+            val effectiveSubFileName: String? = if (subPfd != null) {
+                subFd = subPfd.detachFd()
+                subDetached = true
+                subFileName
+            } else {
+                null
+            }
+            val resultJson = engine.loadMedia(videoFd, fileName, subFd, effectiveSubFileName)
+            transferredToNative = true
             if (isJsonOk(resultJson)) {
                 isSessionActive = true
                 lockManager.onMediaLoaded()
             }
             resultJson
         } catch (t: Throwable) {
-            if (!detached) {
+            if (!videoDetached) {
                 safeClose(videoPfd)
+            } else if (!transferredToNative && videoFd >= 0) {
+                runCatching { closeRawFd(videoFd) }
+            }
+            if (subPfd != null) {
+                if (!subDetached) {
+                    safeClose(subPfd)
+                } else if (!transferredToNative && subFd >= 0) {
+                    runCatching { closeRawFd(subFd) }
+                }
             }
             errorJson(
                 LanStreamConstants.ERR_SAF_OPEN_FAILED,
@@ -239,9 +274,15 @@ class LanStreamService : Service() {
             return controller.startServer(portStart, portEnd)
         }
 
-        override fun loadMedia(videoPfd: ParcelFileDescriptor?, fileName: String?): String {
-            val wrapped = videoPfd?.let(::ParcelFileDescriptorAdapter)
-            return controller.loadMedia(wrapped, fileName ?: "")
+        override fun loadMedia(
+            videoPfd: ParcelFileDescriptor?,
+            fileName: String?,
+            subPfd: ParcelFileDescriptor?,
+            subFileName: String?
+        ): String {
+            val wrappedVideo = videoPfd?.let(::ParcelFileDescriptorAdapter)
+            val wrappedSub = subPfd?.let(::ParcelFileDescriptorAdapter)
+            return controller.loadMedia(wrappedVideo, fileName ?: "", wrappedSub, subFileName)
         }
 
         override fun unloadMedia(): Int {

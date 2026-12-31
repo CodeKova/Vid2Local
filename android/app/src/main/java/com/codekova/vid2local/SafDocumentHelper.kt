@@ -159,6 +159,89 @@ class SafDocumentHelper(
         }
     }
 
+    fun <T> withOpenedOptionalReadOnlyFd(
+        uriString: String?,
+        previouslyPersisted: Boolean,
+        block: (AutoCloseable?, String?) -> T
+    ): SafOpenResult<T> {
+        if (uriString.isNullOrBlank()) {
+            return try {
+                val result = block(null, null)
+                SafOpenResult.Success(value = result, displayName = "")
+            } catch (ex: Exception) {
+                SafOpenResult.Error(
+                    errorCode = LanStreamConstants.ERR_SAF_OPEN_FAILED,
+                    message = ex.message ?: "Error al procesar la operación SAF sin subtítulo."
+                )
+            }
+        }
+        val displayName = resolveDisplayName(uriString)
+        return withOpenedReadOnlyFd(uriString, previouslyPersisted) { fd ->
+            block(fd, displayName)
+        }
+    }
+
+    fun <T> openMediaAndSubtitleFds(
+        videoUriString: String,
+        videoPreviouslyPersisted: Boolean,
+        subUriString: String? = null,
+        subPreviouslyPersisted: Boolean = false,
+        block: (AutoCloseable, String, AutoCloseable?, String?) -> T
+    ): SafOpenResult<T> {
+        val videoDisplayName = resolveDisplayName(videoUriString)
+        var nestedError: SafOpenResult.Error? = null
+        val outerResult = withOpenedReadOnlyFd(videoUriString, videoPreviouslyPersisted) { videoFd ->
+            val subResult = withOpenedOptionalReadOnlyFd(
+                uriString = subUriString,
+                previouslyPersisted = subPreviouslyPersisted
+            ) { subFd, subDisplayName ->
+                block(videoFd, videoDisplayName, subFd, subDisplayName)
+            }
+            when (subResult) {
+                is SafOpenResult.Success -> subResult.value
+                is SafOpenResult.Error -> {
+                    nestedError = subResult
+                    null
+                }
+            }
+        }
+        nestedError?.let { return it }
+        @Suppress("UNCHECKED_CAST")
+        return when (outerResult) {
+            is SafOpenResult.Success -> SafOpenResult.Success(
+                value = outerResult.value as T,
+                displayName = outerResult.displayName,
+                warnings = outerResult.warnings
+            )
+            is SafOpenResult.Error -> outerResult
+        }
+    }
+
+    fun <T> openAndSendParcelFds(
+        videoUriString: String,
+        videoPreviouslyPersisted: Boolean,
+        subUriString: String? = null,
+        subPreviouslyPersisted: Boolean = false,
+        send: (ParcelFileDescriptor, String, ParcelFileDescriptor?, String?) -> T
+    ): SafOpenResult<T> {
+        return openMediaAndSubtitleFds(
+            videoUriString = videoUriString,
+            videoPreviouslyPersisted = videoPreviouslyPersisted,
+            subUriString = subUriString,
+            subPreviouslyPersisted = subPreviouslyPersisted
+        ) { videoFd, videoName, subFd, subName ->
+            val videoPfd = videoFd as? ParcelFileDescriptor
+                ?: throw IllegalStateException("El descriptor SAF de video no es un ParcelFileDescriptor.")
+            val subPfd = if (subFd != null) {
+                subFd as? ParcelFileDescriptor
+                    ?: throw IllegalStateException("El descriptor SAF de subtítulo no es un ParcelFileDescriptor.")
+            } else {
+                null
+            }
+            send(videoPfd, videoName, subPfd, subName)
+        }
+    }
+
     private fun resolveDisplayName(uriString: String): String {
         val queried = try {
             resolver.queryDisplayName(uriString)
