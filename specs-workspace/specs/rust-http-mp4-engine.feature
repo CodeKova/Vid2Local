@@ -203,11 +203,11 @@ Feature: Motor nativo Rust HTTP/1.1 y MP4 sin transcodificación
         | archivo de cero bytes    |
 
     @sc-rust-http-mp4-engine-22
-    Scenario: subFd válido se cierra en Active con advertencia WARN_SUB_IGNORED_IN_ACTIVE
+    Scenario: subFd válido se adopta y cierra sin advertencia WARN_SUB_IGNORED_IN_ACTIVE
       When se invoca nativeLoadMedia con videoFd válido junto a un subFd distinto válido
       Then la carga reemplaza con éxito la sesión activa
       And el subFd adoptado queda cerrado
-      And registra la advertencia "WARN_SUB_IGNORED_IN_ACTIVE"
+      And no registra la advertencia "WARN_SUB_IGNORED_IN_ACTIVE"
 
     @sc-rust-http-mp4-engine-23
     Scenario Outline: Códecs prohibidos o moov excesivo abortan preservando la sesión previa

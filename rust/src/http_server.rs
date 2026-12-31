@@ -9,10 +9,10 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::Path;
+use axum::extract::{Path, RawQuery};
 use axum::http::header::{
     ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
-    ETAG, IF_RANGE, PRAGMA, RANGE, RETRY_AFTER,
+    ETAG, IF_RANGE, PRAGMA, RANGE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
@@ -366,6 +366,20 @@ fn build_router(rt: &'static EngineRuntime) -> Router {
             ),
         )
         .route(
+            "/media/{sid}/subs.json",
+            any(move |method: Method, Path(sid): Path<String>| {
+                handle_subs_json_any(rt, method, sid)
+            }),
+        )
+        .route(
+            "/media/{sid}/subs.vtt",
+            any(
+                move |method: Method, Path(sid): Path<String>, RawQuery(raw_query): RawQuery| {
+                    handle_subs_vtt_any(rt, method, sid, raw_query)
+                },
+            ),
+        )
+        .route(
             "/api/telemetry",
             any(move |method: Method, headers: HeaderMap, body: Body| {
                 handle_telemetry_any(rt, method, headers, body)
@@ -556,6 +570,102 @@ async fn handle_media_any(
             }
         }
     }
+}
+
+async fn handle_subs_json_any(
+    rt: &'static EngineRuntime,
+    method: Method,
+    sid: String,
+) -> Response {
+    let subtitles = {
+        let guard = rt.session.read().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return no_store_empty(StatusCode::GONE);
+        };
+        if active.state == SessionState::Empty || active.session_id != sid {
+            return no_store_empty(StatusCode::GONE);
+        }
+        active.subtitles.clone()
+    };
+
+    if method != Method::GET {
+        return method_not_allowed("GET");
+    }
+
+    let Some(doc) = subtitles else {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    };
+
+    let mut resp = Response::new(Body::from(doc.to_json_bytes().to_vec()));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+async fn handle_subs_vtt_any(
+    rt: &'static EngineRuntime,
+    method: Method,
+    sid: String,
+    raw_query: Option<String>,
+) -> Response {
+    let subtitles = {
+        let guard = rt.session.read().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = guard.as_ref() else {
+            return no_store_empty(StatusCode::GONE);
+        };
+        if active.state == SessionState::Empty || active.session_id != sid {
+            return no_store_empty(StatusCode::GONE);
+        }
+        active.subtitles.clone()
+    };
+
+    if method != Method::GET {
+        return method_not_allowed("GET");
+    }
+
+    let Some(doc) = subtitles else {
+        return no_store_empty(StatusCode::NOT_FOUND);
+    };
+
+    let offset_ms = parse_offset_ms_query(raw_query.as_deref());
+    let mut resp = Response::new(Body::from(doc.to_vtt_bytes(offset_ms)));
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/vtt; charset=utf-8"),
+    );
+    h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp
+}
+
+fn parse_offset_ms_query(raw_query: Option<&str>) -> i64 {
+    let Some(q) = raw_query else {
+        return 0;
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "offset_ms" {
+                if let Ok(parsed) = v.trim().parse::<i64>() {
+                    return parsed;
+                }
+            }
+        }
+    }
+    0
 }
 
 fn insert_common_media_headers(

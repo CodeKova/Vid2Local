@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -7,7 +8,8 @@ use jni::JNIEnv;
 
 use crate::saf_io::OwnedSafPair;
 use crate::types::{
-    ActiveSession, ErrorCode, EventLevel, LoadMediaResponse, SessionState, StartServerResponse,
+    ActiveSession, ErrorCode, EventLevel, LoadMediaResponse, MediaInspection, SessionState,
+    StartServerResponse, SubtitleDocument, WarningDto,
 };
 
 const START_SERVER_ERR_FALLBACK: &str =
@@ -74,10 +76,81 @@ pub fn core_load_media(
     core_load_media_with_pair(saf_pair, file_name, sub_file_name)
 }
 
+fn load_subtitles_non_fatal(
+    sub_file: Option<Arc<File>>,
+    sub_file_name: Option<&str>,
+    video_file: &File,
+    inspection: &MediaInspection,
+) -> (Option<Arc<SubtitleDocument>>, Vec<WarningDto>) {
+    if let Some(sf) = sub_file {
+        let read_res = crate::subtitles::read_bounded_subtitle(&*sf);
+        drop(sf);
+        let raw = match read_res {
+            Ok(bytes) => bytes,
+            Err(err_dto) => {
+                return (
+                    None,
+                    vec![WarningDto {
+                        code: err_dto.code,
+                        detail: err_dto.detail,
+                    }],
+                );
+            }
+        };
+        return match crate::subtitles::normalize_subtitle_bytes(
+            &raw,
+            sub_file_name,
+            inspection.nominal_fps_milli,
+            inspection.is_vfr,
+        ) {
+            Ok(res) => (Some(Arc::new(res.document)), res.warnings),
+            Err(err_dto) => (
+                None,
+                vec![WarningDto {
+                    code: err_dto.code,
+                    detail: err_dto.detail,
+                }],
+            ),
+        };
+    }
+
+    if let Some(track) = crate::mp4_inspector::select_preferred_tx3g_track(&inspection.tx3g_tracks) {
+        let srt_bytes = match crate::mp4_inspector::extract_tx3g_track_as_srt(video_file, track) {
+            Ok(bytes) => bytes,
+            Err(err_dto) => {
+                return (
+                    None,
+                    vec![WarningDto {
+                        code: err_dto.code,
+                        detail: err_dto.detail,
+                    }],
+                );
+            }
+        };
+        return match crate::subtitles::normalize_subtitle_bytes(
+            &srt_bytes,
+            None,
+            inspection.nominal_fps_milli,
+            inspection.is_vfr,
+        ) {
+            Ok(res) => (Some(Arc::new(res.document)), res.warnings),
+            Err(err_dto) => (
+                None,
+                vec![WarningDto {
+                    code: err_dto.code,
+                    detail: err_dto.detail,
+                }],
+            ),
+        };
+    }
+
+    (None, Vec::new())
+}
+
 fn core_load_media_with_pair(
     saf_pair: OwnedSafPair,
     file_name: &str,
-    _sub_file_name: Option<&str>,
+    sub_file_name: Option<&str>,
 ) -> LoadMediaResponse {
     let rt = match crate::init_runtime() {
         Ok(rt) => rt,
@@ -85,7 +158,7 @@ fn core_load_media_with_pair(
     };
     let _guard = rt.lifecycle_mu.lock().unwrap_or_else(|e| e.into_inner());
 
-    let (file, file_size, mut warnings) = match saf_pair.into_validated_video_file() {
+    let (file, file_size, sub_file, mut warnings) = match saf_pair.into_validated_files() {
         Ok(v) => v,
         Err((code, msg)) => {
             rt.telemetry.record(EventLevel::Warn, code.as_str(), &msg);
@@ -109,6 +182,9 @@ fn core_load_media_with_pair(
         }
     };
 
+    let (subtitles, sub_warnings) =
+        load_subtitles_non_fatal(sub_file, sub_file_name, &file, &inspection);
+
     let session_id = match generate_session_id() {
         Ok(sid) => sid,
         Err((code, msg)) => {
@@ -118,6 +194,7 @@ fn core_load_media_with_pair(
     };
 
     warnings.extend(inspection.warnings);
+    warnings.extend(sub_warnings);
     for w in &warnings {
         rt.telemetry.record(EventLevel::Warn, &w.code, &w.detail);
     }
@@ -137,6 +214,7 @@ fn core_load_media_with_pair(
         needs_eac3_check: inspection.needs_eac3_check,
         needs_hevc_check: inspection.needs_hevc_check,
         needs_vp9_check: inspection.needs_vp9_check,
+        subtitles,
     };
 
     // Atomic session swap: previous session remains untouched on any error above.
@@ -704,13 +782,14 @@ mod tests {
     }
 
     #[test]
-    fn core_load_media_with_valid_sub_fd_emits_warning_and_closes_sub() {
+    fn core_load_media_with_valid_sub_fd_loads_subtitles_and_closes_sub() {
         let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(core_init(2), 0);
 
         let mp4 = make_valid_mp4_tempfile();
         let mut sub = NamedTempFile::new().expect("create sub");
-        sub.write_all(b"WEBVTT\n\n").expect("write sub");
+        sub.write_all(b"WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nHola mundo\n")
+            .expect("write sub");
         sub.flush().expect("flush sub");
 
         let video_raw = mp4.reopen().expect("reopen mp4").into_raw_fd();
@@ -718,22 +797,19 @@ mod tests {
 
         let resp = core_load_media(video_raw, "movie.mp4", sub_raw, Some("movie.vtt"));
         assert!(resp.ok, "expected load with subFd to succeed: {resp:?}");
-        assert!(!fd_is_open(sub_raw), "sub_fd must be closed in Active Increment");
+        assert!(!fd_is_open(sub_raw), "sub_fd must be closed after loading");
         assert!(
-            resp.warnings
+            !resp
+                .warnings
                 .iter()
                 .any(|w| w.code == WarnCode::WarnSubIgnoredInActive.as_str()),
-            "expected WARN_SUB_IGNORED_IN_ACTIVE warning"
+            "must not emit WARN_SUB_IGNORED_IN_ACTIVE when subtitle pipeline is active"
         );
 
-        let snap: TelemetrySnapshot =
-            serde_json::from_str(&core_poll_telemetry_snapshot(0)).expect("parse snapshot");
-        assert!(
-            snap.events
-                .iter()
-                .any(|e| e.code == WarnCode::WarnSubIgnoredInActive.as_str()),
-            "expected WARN_SUB_IGNORED_IN_ACTIVE in telemetry ring"
-        );
+        let dto = crate::runtime().current_session_dto();
+        let sid = resp.session_id.expect("session_id");
+        assert_eq!(dto.subs_json_url.as_deref(), Some(format!("/media/{sid}/subs.json").as_str()));
+        assert_eq!(dto.subs_vtt_url.as_deref(), Some(format!("/media/{sid}/subs.vtt").as_str()));
 
         assert_eq!(core_unload_media(), 0);
     }

@@ -189,6 +189,7 @@ fn make_synthetic_session(
         needs_eac3_check: false,
         needs_hevc_check: false,
         needs_vp9_check: false,
+        subtitles: None,
     };
     (session, tmp)
 }

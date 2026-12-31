@@ -4,7 +4,7 @@ import android.os.ParcelFileDescriptor;
 
 interface ILanStreamService {
     String startServer(int portStart, int portEnd);
-    String loadMedia(in ParcelFileDescriptor videoPfd, String fileName);
+    String loadMedia(in ParcelFileDescriptor videoPfd, String fileName, in ParcelFileDescriptor subPfd, String subFileName);
     int unloadMedia();
     int stopServer();
     String pollTelemetrySnapshot(long sinceSeq);

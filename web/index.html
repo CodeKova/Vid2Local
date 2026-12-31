@@ -49,6 +49,48 @@
       z-index: 20;
     }
 
+    #sub-overlay.sub-size-s {
+      font-size: 24px;
+    }
+
+    #sub-overlay.sub-size-m {
+      font-size: 32px;
+    }
+
+    #sub-overlay.sub-size-l {
+      font-size: 42px;
+    }
+
+    #subs-menu {
+      display: none;
+      position: absolute;
+      left: 12%;
+      right: 12%;
+      bottom: 18%;
+      padding: 18px 22px;
+      background: #0D0D0D;
+      border: 3px solid #FFD600;
+      color: #FFFFFF;
+      z-index: 45;
+      text-align: center;
+    }
+
+    #subs-menu-title {
+      margin: 0 0 10px 0;
+      font-size: 28px;
+      color: #FFD600;
+    }
+
+    #subs-menu-status {
+      margin: 0 0 14px 0;
+      font-size: 24px;
+      color: #EEEEEE;
+    }
+
+    #subs-menu-actions {
+      text-align: center;
+    }
+
     .tv-btn {
       display: inline-block;
       margin: 6px 8px;
@@ -324,7 +366,7 @@
 <body>
   <div id="player-stage">
     <video id="tv-video" preload="metadata" playsinline="playsinline"></video>
-    <div id="sub-overlay"></div>
+    <div id="sub-overlay" class="sub-size-m"></div>
 
     <div id="initial-overlay">
       <div id="initial-card">
@@ -349,6 +391,18 @@
         <button id="btn-stop" class="tv-btn" type="button">Stop</button>
         <button id="btn-subs" class="tv-btn" type="button">Subs</button>
         <button id="btn-diag" class="tv-btn" type="button">Diag</button>
+      </div>
+    </div>
+
+    <div id="subs-menu">
+      <h2 id="subs-menu-title">Subtitulos</h2>
+      <p id="subs-menu-status">Modo: Overlay | Tamano: M | Desfase: 0.0 s</p>
+      <div id="subs-menu-actions">
+        <button id="btn-sub-mode" class="tv-btn" type="button">Modo: Overlay</button>
+        <button id="btn-sub-size" class="tv-btn" type="button">Tamano: M</button>
+        <button id="btn-sub-offset-minus" class="tv-btn" type="button">-0.5 s</button>
+        <button id="btn-sub-offset-plus" class="tv-btn" type="button">+0.5 s</button>
+        <button id="btn-sub-close" class="tv-btn" type="button">Cerrar</button>
       </div>
     </div>
 
@@ -384,9 +438,12 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       var STALL_CONTINUOUS_MS = 2500;
       var STALL_DEBOUNCE_MS = 1000;
       var TOAST_DURATION_MS = 4500;
+      var SUB_SYNC_INTERVAL_MS = 100;
+      var SUB_OFFSET_STEP_MS = 500;
+      var SUB_SIZES = ["S", "M", "L"];
+      var SUB_SIZE_PX = { S: "24px", M: "32px", L: "42px" };
 
       var EMPTY_MSG = "Sin pel\u00edcula cargada en el tel\u00e9fono \u2014 puls\u00e1 OK para reintentar";
-      var SUBS_ACTIVE_MSG = "Subt\u00edtulos disponibles en Next Increment";
       var HIGH_PROFILE_MSG = "Aviso: perfil o FPS altos (WARN_MEDIA_HIGH_PROFILE_OR_FPS). Puede requerir mas ancho de banda o CPU en TV legacy.";
       var STALL_MSG = "ERR_NET_THROUGHPUT_STALL: demora de red detectada. Verifique Wi-Fi 2.4 GHz o ahorro DTIM del router.";
 
@@ -397,6 +454,8 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       var statusMessage = document.getElementById("status-message");
       var sessionMeta = document.getElementById("session-meta");
       var controlsBar = document.getElementById("controls-bar");
+      var subsMenu = document.getElementById("subs-menu");
+      var subsMenuStatus = document.getElementById("subs-menu-status");
       var progressFill = document.getElementById("progress-fill");
       var timeLabel = document.getElementById("time-label");
       var toastBanner = document.getElementById("toast-banner");
@@ -412,15 +471,22 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       var btnStop = document.getElementById("btn-stop");
       var btnSubs = document.getElementById("btn-subs");
       var btnDiag = document.getElementById("btn-diag");
+      var btnSubMode = document.getElementById("btn-sub-mode");
+      var btnSubSize = document.getElementById("btn-sub-size");
+      var btnSubOffsetMinus = document.getElementById("btn-sub-offset-minus");
+      var btnSubOffsetPlus = document.getElementById("btn-sub-offset-plus");
+      var btnSubClose = document.getElementById("btn-sub-close");
       var btnDiagClose = document.getElementById("btn-diag-close");
       var btnDiagReload = document.getElementById("btn-diag-reload");
 
       var controlButtons = [btnRw, btnPlayPause, btnFf, btnStop, btnSubs, btnDiag];
+      var subMenuButtons = [btnSubMode, btnSubSize, btnSubOffsetMinus, btnSubOffsetPlus, btnSubClose];
       var diagButtons = [btnDiagClose, btnDiagReload];
 
       var currentSession = window.__VID2LOCAL__ || null;
       var uiState = "initial";
       var prevStateBeforeDiag = "initial";
+      var prevStateBeforeSubsMenu = "playing_hidden_bar";
       var focusIndex = 0;
       var assignedVideoUrl = null;
       var lastDiagCode = "";
@@ -435,6 +501,17 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       var lastProgressTime = 0;
 
       var toastTimer = null;
+
+      var subCues = [];
+      var subMaxEndPrefix = [];
+      var subLoadedUrl = null;
+      var subMode = "overlay";
+      var subSizeIdx = 1;
+      var subOffsetMs = 0;
+      var baseTimeOffsetMs = 0;
+      var subSyncTimer = null;
+      var subNativeFullscreen = false;
+      var subTrackEl = null;
 
       function clipStr(val, maxLen) {
         var s = (val === null || val === undefined) ? "" : String(val);
@@ -703,6 +780,9 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         for (i = 0; i < controlButtons.length; i = i + 1) {
           removeClass(controlButtons[i], "is-focused");
         }
+        for (i = 0; i < subMenuButtons.length; i = i + 1) {
+          removeClass(subMenuButtons[i], "is-focused");
+        }
         for (i = 0; i < diagButtons.length; i = i + 1) {
           removeClass(diagButtons[i], "is-focused");
         }
@@ -711,6 +791,9 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       function getActiveButtons() {
         if (uiState === "controls_visible") {
           return controlButtons;
+        }
+        if (uiState === "subs_menu") {
+          return subMenuButtons;
         }
         if (uiState === "diag_open") {
           return diagButtons;
@@ -793,21 +876,31 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         if (nextState === "initial") {
           if (initialOverlay) { initialOverlay.style.display = "block"; }
           if (controlsBar) { controlsBar.style.display = "none"; }
+          if (subsMenu) { subsMenu.style.display = "none"; }
           if (diagPanel) { diagPanel.style.display = "none"; }
           applyFocusByIndex(0);
         } else if (nextState === "playing_hidden_bar") {
           if (initialOverlay) { initialOverlay.style.display = "none"; }
           if (controlsBar) { controlsBar.style.display = "none"; }
+          if (subsMenu) { subsMenu.style.display = "none"; }
           if (diagPanel) { diagPanel.style.display = "none"; }
           clearAllFocusClasses();
         } else if (nextState === "controls_visible") {
           if (initialOverlay) { initialOverlay.style.display = "none"; }
           if (controlsBar) { controlsBar.style.display = "block"; }
+          if (subsMenu) { subsMenu.style.display = "none"; }
           if (diagPanel) { diagPanel.style.display = "none"; }
           updatePlayPauseLabel();
           updateProgressUI();
           applyFocusByIndex(1);
+        } else if (nextState === "subs_menu") {
+          if (initialOverlay) { initialOverlay.style.display = "none"; }
+          if (subsMenu) { subsMenu.style.display = "block"; }
+          if (diagPanel) { diagPanel.style.display = "none"; }
+          updateSubsMenuLabels();
+          applyFocusByIndex(0);
         } else if (nextState === "diag_open") {
+          if (subsMenu) { subsMenu.style.display = "none"; }
           if (diagPanel) { diagPanel.style.display = "block"; }
           renderDiagContent();
           applyFocusByIndex(0);
@@ -879,9 +972,430 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         } catch (eExit) {}
       }
 
+      function formatOffsetSeconds(offsetMs) {
+        var sec = offsetMs / 1000;
+        var sign = sec > 0 ? "+" : "";
+        return sign + sec.toFixed(1) + " s";
+      }
+
+      function applySubtitleSizeClass() {
+        if (!subOverlay) {
+          return;
+        }
+        var sizeKey = SUB_SIZES[subSizeIdx] || "M";
+        removeClass(subOverlay, "sub-size-s");
+        removeClass(subOverlay, "sub-size-m");
+        removeClass(subOverlay, "sub-size-l");
+        addClass(subOverlay, "sub-size-" + sizeKey.toLowerCase());
+        subOverlay.style.fontSize = SUB_SIZE_PX[sizeKey] || "32px";
+      }
+
+      function updateSubsMenuLabels() {
+        var modeLabel = (subMode === "track") ? "<track>" : "Overlay";
+        var sizeKey = SUB_SIZES[subSizeIdx] || "M";
+        var offsetText = formatOffsetSeconds(subOffsetMs);
+        setText(btnSubMode, "Modo: " + modeLabel);
+        setText(btnSubSize, "Tamano: " + sizeKey);
+        setText(subsMenuStatus, "Modo: " + modeLabel + " | Tamano: " + sizeKey + " | Desfase: " + offsetText);
+      }
+
+      function clearElementChildren(el) {
+        if (!el) {
+          return;
+        }
+        while (el.firstChild) {
+          el.removeChild(el.firstChild);
+        }
+      }
+
+      function appendTextWithBreaks(container, text) {
+        var s = (text === null || text === undefined) ? "" : String(text);
+        var lines = s.split(/\r?\n/);
+        var i;
+        for (i = 0; i < lines.length; i = i + 1) {
+          if (i > 0 && typeof document.createElement === "function") {
+            container.appendChild(document.createElement("br"));
+          }
+          if (typeof document.createTextNode === "function") {
+            container.appendChild(document.createTextNode(lines[i]));
+          }
+        }
+      }
+
+      function hideSubOverlay() {
+        if (!subOverlay) {
+          return;
+        }
+        if (typeof subOverlay.removeChild === "function") {
+          clearElementChildren(subOverlay);
+        }
+        setText(subOverlay, "");
+        subOverlay.style.display = "none";
+      }
+
+      function renderSubOverlayTexts(texts) {
+        if (!subOverlay) {
+          return;
+        }
+        if (!texts || texts.length === 0) {
+          hideSubOverlay();
+          return;
+        }
+        var joined = texts.join("\n");
+        if (typeof subOverlay.appendChild === "function" &&
+            typeof document.createTextNode === "function" &&
+            typeof document.createElement === "function") {
+          clearElementChildren(subOverlay);
+          appendTextWithBreaks(subOverlay, joined);
+        } else {
+          setText(subOverlay, joined);
+        }
+        subOverlay.style.display = "block";
+      }
+
+      function buildMaxEndPrefix(cues) {
+        var prefix = [];
+        var runningMax = 0;
+        var i;
+        var endVal;
+        for (i = 0; i < cues.length; i = i + 1) {
+          endVal = cues[i][1];
+          if (i === 0 || endVal > runningMax) {
+            runningMax = endVal;
+          }
+          prefix.push(runningMax);
+        }
+        return prefix;
+      }
+
+      function normalizeParsedCues(data) {
+        var raw = (data && data.cues && data.cues.length) ? data.cues : [];
+        var out = [];
+        var i;
+        var c;
+        var startMs;
+        var endMs;
+        var text;
+        for (i = 0; i < raw.length; i = i + 1) {
+          c = raw[i];
+          if (c && c.length >= 3) {
+            startMs = Number(c[0]);
+            endMs = Number(c[1]);
+            text = (c[2] === null || c[2] === undefined) ? "" : String(c[2]);
+            if (isFinite(startMs) && isFinite(endMs) && endMs >= startMs) {
+              out.push([startMs, endMs, text]);
+            }
+          }
+        }
+        out.sort(function (a, b) {
+          if (a[0] !== b[0]) {
+            return a[0] - b[0];
+          }
+          return a[1] - b[1];
+        });
+        return out;
+      }
+
+      function findActiveSubCues(queryMs) {
+        var n = subCues.length;
+        if (n === 0 || subMaxEndPrefix.length !== n) {
+          return [];
+        }
+        var lo = 0;
+        var hi = n - 1;
+        var lastStart = -1;
+        var mid;
+        while (lo <= hi) {
+          mid = (lo + hi) >> 1;
+          if (subCues[mid][0] <= queryMs) {
+            lastStart = mid;
+            lo = mid + 1;
+          } else {
+            hi = mid - 1;
+          }
+        }
+        if (lastStart < 0) {
+          return [];
+        }
+
+        lo = 0;
+        hi = lastStart;
+        var firstPossible = -1;
+        while (lo <= hi) {
+          mid = (lo + hi) >> 1;
+          if (subMaxEndPrefix[mid] >= queryMs) {
+            firstPossible = mid;
+            hi = mid - 1;
+          } else {
+            lo = mid + 1;
+          }
+        }
+        if (firstPossible < 0) {
+          return [];
+        }
+
+        var active = [];
+        var i;
+        for (i = firstPossible; i <= lastStart; i = i + 1) {
+          if (subCues[i][0] <= queryMs && queryMs <= subCues[i][1]) {
+            active.push(subCues[i][2]);
+          }
+        }
+        return active;
+      }
+
+      function getSubQueryTimeMs() {
+        var curSec = (video && typeof video.currentTime === "number") ? video.currentTime : 0;
+        return Math.round((curSec * 1000) + baseTimeOffsetMs) - subOffsetMs;
+      }
+
+      function updateSubtitleOverlay() {
+        if (subMode !== "overlay" || subNativeFullscreen || subCues.length === 0) {
+          hideSubOverlay();
+          return;
+        }
+        if (subMode === "overlay") {
+          var qMs = getSubQueryTimeMs();
+          var activeTexts = findActiveSubCues(qMs);
+          renderSubOverlayTexts(activeTexts);
+        }
+      }
+
+      function startSubSyncLoop() {
+        stopSubSyncLoop();
+        if (typeof setInterval === "function") {
+          subSyncTimer = setInterval(function () {
+            updateSubtitleOverlay();
+          }, SUB_SYNC_INTERVAL_MS);
+        }
+      }
+
+      function stopSubSyncLoop() {
+        if (subSyncTimer !== null) {
+          if (typeof clearInterval === "function") {
+            clearInterval(subSyncTimer);
+          }
+          subSyncTimer = null;
+        }
+      }
+
+      function fetchSubtitlesJson(url) {
+        var done = false;
+        var timer = null;
+        var xhr = null;
+        if (!url) {
+          subCues = [];
+          subMaxEndPrefix = [];
+          subLoadedUrl = null;
+          hideSubOverlay();
+          return;
+        }
+        if (subLoadedUrl === url && subCues.length > 0) {
+          return;
+        }
+        subLoadedUrl = url;
+        try {
+          xhr = new XMLHttpRequest();
+          xhr.open("GET", url, true);
+          try {
+            xhr.timeout = XHR_TIMEOUT_MS;
+          } catch (eTimeout) {}
+
+          timer = setTimeout(function () {
+            if (!done) {
+              done = true;
+              try {
+                xhr.abort();
+              } catch (eAbort) {}
+            }
+          }, XHR_TIMEOUT_MS);
+
+          xhr.onreadystatechange = function () {
+            if (xhr.readyState === 4 && !done) {
+              done = true;
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              if (xhr.status === 200 && xhr.responseText) {
+                try {
+                  var parsed = JSON.parse(xhr.responseText);
+                  subCues = normalizeParsedCues(parsed);
+                  subMaxEndPrefix = buildMaxEndPrefix(subCues);
+                  updateSubtitleOverlay();
+                } catch (eParse) {
+                  subCues = [];
+                  subMaxEndPrefix = [];
+                  hideSubOverlay();
+                }
+              }
+            }
+          };
+
+          xhr.send(null);
+        } catch (eSend) {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+        }
+      }
+
+      function buildVttUrl() {
+        if (!currentSession || !currentSession.subs_vtt_url) {
+          return null;
+        }
+        var base = String(currentSession.subs_vtt_url);
+        var sep = (base.indexOf("?") === -1) ? "?" : "&";
+        return base + sep + "offset_ms=" + String(subOffsetMs);
+      }
+
+      function disableAllTextTracks() {
+        if (!video || !video.textTracks) {
+          return;
+        }
+        var i;
+        for (i = 0; i < video.textTracks.length; i = i + 1) {
+          try {
+            video.textTracks[i].mode = "disabled";
+          } catch (eDis) {}
+        }
+      }
+
+      function attachOrReloadTrackElement(vttUrl) {
+        if (!video || !vttUrl) {
+          return;
+        }
+        if (subTrackEl && typeof video.removeChild === "function") {
+          try {
+            video.removeChild(subTrackEl);
+          } catch (eRem) {}
+          subTrackEl = null;
+        }
+        if (typeof document.createElement !== "function" || typeof video.appendChild !== "function") {
+          return;
+        }
+        var tr = document.createElement("track");
+        if (typeof tr.setAttribute === "function") {
+          tr.setAttribute("kind", "subtitles");
+          tr.setAttribute("label", "Subtitulos");
+          tr.setAttribute("srclang", "es");
+          tr.setAttribute("src", vttUrl);
+          tr.setAttribute("default", "default");
+        } else {
+          tr.kind = "subtitles";
+          tr.label = "Subtitulos";
+          tr.srclang = "es";
+          tr.src = vttUrl;
+          tr.default = true;
+        }
+        video.appendChild(tr);
+        subTrackEl = tr;
+      }
+
+      function reportTrackIgnored(reason) {
+        sendTelemetry({
+          type: "ERROR",
+          session_id: getSessionId(),
+          code: "ERR_SUB_TRACK_IGNORED_BY_TV",
+          detail: "Fallback a #sub-overlay: " + String(reason || "textTracks no disponible"),
+          media: buildMediaInfo(null)
+        });
+      }
+
+      function activateTrackMode(reasonContext) {
+        var vttUrl = buildVttUrl();
+        if (vttUrl) {
+          attachOrReloadTrackElement(vttUrl);
+        }
+        if (!video || !video.textTracks || video.textTracks.length === 0) {
+          subMode = "overlay";
+          disableAllTextTracks();
+          updateSubsMenuLabels();
+          updateSubtitleOverlay();
+          reportTrackIgnored(reasonContext || "video.textTracks ausente o vacio");
+          return false;
+        }
+        var track0 = video.textTracks[0];
+        try {
+          track0.mode = "showing";
+          if (track0.mode !== "showing") {
+            throw new Error("track.mode no quedo en showing");
+          }
+        } catch (eTrack) {
+          subMode = "overlay";
+          disableAllTextTracks();
+          updateSubsMenuLabels();
+          updateSubtitleOverlay();
+          reportTrackIgnored((eTrack && eTrack.message) ? eTrack.message : "fallo al asignar mode=showing");
+          return false;
+        }
+        subMode = "track";
+        hideSubOverlay();
+        updateSubsMenuLabels();
+        return true;
+      }
+
+      function activateOverlayMode() {
+        subMode = "overlay";
+        disableAllTextTracks();
+        updateSubsMenuLabels();
+        updateSubtitleOverlay();
+      }
+
+      function handleSubModeToggle() {
+        if (subMode === "overlay") {
+          activateTrackMode("conmutacion manual a <track>");
+        } else {
+          activateOverlayMode();
+        }
+      }
+
+      function handleSubSizeCycle() {
+        subSizeIdx = (subSizeIdx + 1) % SUB_SIZES.length;
+        applySubtitleSizeClass();
+        updateSubsMenuLabels();
+      }
+
+      function handleSubOffsetAdjust(deltaMs) {
+        subOffsetMs = subOffsetMs + deltaMs;
+        updateSubsMenuLabels();
+        if (subMode === "track") {
+          var vttUrl = buildVttUrl();
+          if (vttUrl) {
+            attachOrReloadTrackElement(vttUrl);
+          }
+          if (video && video.textTracks && video.textTracks.length > 0) {
+            try {
+              video.textTracks[0].mode = "showing";
+            } catch (eTrackOffset) {
+              subMode = "overlay";
+              disableAllTextTracks();
+              updateSubsMenuLabels();
+              updateSubtitleOverlay();
+              reportTrackIgnored("fallo al recargar track con offset_ms");
+            }
+          }
+        } else {
+          updateSubtitleOverlay();
+        }
+      }
+
+      function closeSubsMenu() {
+        var target = prevStateBeforeSubsMenu || "playing_hidden_bar";
+        if (target === "subs_menu" || target === "diag_open") {
+          target = "playing_hidden_bar";
+        }
+        setUiState(target);
+      }
+
       function prepareSubtitlesHook() {
-        if (subOverlay) {
-          subOverlay.style.display = "none";
+        applySubtitleSizeClass();
+        if (currentSession && currentSession.subs_json_url) {
+          fetchSubtitlesJson(currentSession.subs_json_url);
+          startSubSyncLoop();
+        } else {
+          hideSubOverlay();
         }
       }
 
@@ -1039,8 +1553,11 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         }
         cancelWatchdog();
         cancelStallTimer();
+        stopSubSyncLoop();
+        hideSubOverlay();
         stallTimestamps = [];
         lastProgressTime = 0;
+        subNativeFullscreen = false;
         if (isFullscreenActive()) {
           exitFullscreenSafe();
         }
@@ -1084,7 +1601,12 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
       }
 
       function handleSubsKey() {
-        showToast(SUBS_ACTIVE_MSG);
+        if (uiState === "subs_menu") {
+          closeSubsMenu();
+        } else {
+          prevStateBeforeSubsMenu = (uiState === "diag_open") ? "playing_hidden_bar" : uiState;
+          setUiState("subs_menu");
+        }
       }
 
       function handleDiagToggle() {
@@ -1115,6 +1637,16 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
           handleSubsKey();
         } else if (el === btnDiag) {
           handleDiagToggle();
+        } else if (el === btnSubMode) {
+          handleSubModeToggle();
+        } else if (el === btnSubSize) {
+          handleSubSizeCycle();
+        } else if (el === btnSubOffsetMinus) {
+          handleSubOffsetAdjust(-SUB_OFFSET_STEP_MS);
+        } else if (el === btnSubOffsetPlus) {
+          handleSubOffsetAdjust(SUB_OFFSET_STEP_MS);
+        } else if (el === btnSubClose) {
+          closeSubsMenu();
         } else if (el === btnDiagClose) {
           closeDiagPanel();
         } else if (el === btnDiagReload) {
@@ -1130,6 +1662,8 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
           setText(statusMessage, EMPTY_MSG);
           setText(sessionMeta, "");
           setText(btnStart, "Reintentar");
+          fetchSubtitlesJson(null);
+          stopSubSyncLoop();
           if (uiState === "diag_open") {
             renderDiagContent();
           }
@@ -1154,6 +1688,13 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
 
         setText(statusMessage, "Pelicula lista para reproducir. Pulsa OK para iniciar.");
         setText(btnStart, "Iniciar reproduccion");
+
+        if (currentSession.subs_json_url) {
+          fetchSubtitlesJson(currentSession.subs_json_url);
+        } else {
+          fetchSubtitlesJson(null);
+          stopSubSyncLoop();
+        }
 
         if (currentSession.warnings && currentSession.warnings.length > 0) {
           var i;
@@ -1263,6 +1804,11 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         bindButton(btnStop, 3, handleStopAction);
         bindButton(btnSubs, 4, handleSubsKey);
         bindButton(btnDiag, 5, handleDiagToggle);
+        bindButton(btnSubMode, 0, handleSubModeToggle);
+        bindButton(btnSubSize, 1, handleSubSizeCycle);
+        bindButton(btnSubOffsetMinus, 2, function () { handleSubOffsetAdjust(-SUB_OFFSET_STEP_MS); });
+        bindButton(btnSubOffsetPlus, 3, function () { handleSubOffsetAdjust(SUB_OFFSET_STEP_MS); });
+        bindButton(btnSubClose, 4, closeSubsMenu);
         bindButton(btnDiagClose, 0, closeDiagPanel);
         bindButton(btnDiagReload, 1, function () { window.location.reload(); });
       }
@@ -1286,6 +1832,10 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
           resetWatchdog();
           cancelStallTimer();
           stallTimestamps = [];
+          if (currentSession && currentSession.subs_json_url) {
+            startSubSyncLoop();
+          }
+          updateSubtitleOverlay();
           sendTelemetry({
             type: "EVENT",
             session_id: getSessionId(),
@@ -1296,6 +1846,7 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
 
         video.addEventListener("seeked", function () {
           updateProgressUI();
+          updateSubtitleOverlay();
           sendTelemetry({
             type: "EVENT",
             session_id: getSessionId(),
@@ -1311,22 +1862,27 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
             cancelStallTimer();
           }
           updateProgressUI();
+          updateSubtitleOverlay();
         }, false);
 
         video.addEventListener("pause", function () {
           cancelWatchdog();
           cancelStallTimer();
+          stopSubSyncLoop();
           updatePlayPauseLabel();
         }, false);
 
         video.addEventListener("ended", function () {
           cancelWatchdog();
           cancelStallTimer();
+          stopSubSyncLoop();
+          hideSubOverlay();
           updatePlayPauseLabel();
         }, false);
 
         video.addEventListener("emptied", function () {
           cancelWatchdog();
+          stopSubSyncLoop();
         }, false);
 
         video.addEventListener("seeking", function () {
@@ -1341,9 +1897,24 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
           onStallEvent();
         }, false);
 
+        video.addEventListener("webkitbeginfullscreen", function () {
+          subNativeFullscreen = true;
+          hideSubOverlay();
+          if (!activateTrackMode("webkitbeginfullscreen")) {
+            subNativeFullscreen = false;
+            updateSubtitleOverlay();
+          }
+        }, false);
+
+        video.addEventListener("webkitendfullscreen", function () {
+          subNativeFullscreen = false;
+          updateSubtitleOverlay();
+        }, false);
+
         video.addEventListener("error", function () {
           cancelWatchdog();
           cancelStallTimer();
+          stopSubSyncLoop();
           var media = buildMediaInfo(null);
           var detail = "MediaError code=" + String(media.error_code) +
             " networkState=" + String(media.network_state) +
@@ -1381,7 +1952,7 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         }
 
         if (code === 37 || code === 38 || code === 39 || code === 40) {
-          if (uiState === "controls_visible" || uiState === "diag_open") {
+          if (uiState === "controls_visible" || uiState === "subs_menu" || uiState === "diag_open") {
             if (code === 37 || code === 38) {
               applyFocusByIndex(focusIndex - 1);
             } else {
@@ -1453,6 +2024,8 @@ var __VID2LOCAL__ = /*__VID2LOCAL_SESSION_JSON__*/null;
         if (code === 461 || code === 27 || code === 8) {
           if (uiState === "diag_open") {
             closeDiagPanel();
+          } else if (uiState === "subs_menu") {
+            closeSubsMenu();
           } else if (uiState === "controls_visible") {
             setUiState("playing_hidden_bar");
           } else if (isFullscreenActive()) {

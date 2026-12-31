@@ -238,19 +238,44 @@ runTest("@sc-legacy-tv-web-client-02 CSS2.1 estricto, 3 bloques <script>, marcad
 // Harness determinista en node:vm para pruebas funcionales (@sc 04..19)
 // ---------------------------------------------------------------------------
 
-function makeElement(id) {
+function makeElement(id, tagName = "div") {
   const listeners = {};
-  return {
+  const attrs = {};
+  const el = {
     id,
-    style: { display: "", width: "" },
+    tagName: String(tagName).toUpperCase(),
+    nodeType: 1,
+    style: { display: "", width: "", fontSize: "" },
     className: "",
     textContent: "",
     innerText: "",
+    childNodes: [],
+    get firstChild() {
+      return this.childNodes.length > 0 ? this.childNodes[0] : null;
+    },
     onclick: null,
     onmouseover: null,
     focused: false,
     focus() {
       this.focused = true;
+    },
+    setAttribute(k, v) {
+      attrs[k] = String(v);
+      this[k] = String(v);
+    },
+    getAttribute(k) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    },
+    appendChild(child) {
+      this.childNodes.push(child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.childNodes.indexOf(child);
+      if (idx !== -1) {
+        this.childNodes.splice(idx, 1);
+      }
+      return child;
     },
     addEventListener(type, fn) {
       if (!listeners[type]) {
@@ -264,6 +289,16 @@ function makeElement(id) {
         fn(evt || { type });
       }
     }
+  };
+  return el;
+}
+
+function makeTextNode(text) {
+  return {
+    nodeType: 3,
+    nodeName: "#text",
+    textContent: String(text),
+    data: String(text)
   };
 }
 
@@ -281,12 +316,29 @@ function createHarness(options = {}) {
     timers.set(id, {
       id,
       fn,
-      at: fakeNow + Math.max(0, Number(delay) || 0)
+      at: fakeNow + Math.max(0, Number(delay) || 0),
+      interval: 0
     });
     return id;
   }
 
   function fakeClearTimeout(id) {
+    timers.delete(id);
+  }
+
+  function fakeSetInterval(fn, delay) {
+    const id = nextTimerId++;
+    const step = Math.max(1, Number(delay) || 1);
+    timers.set(id, {
+      id,
+      fn,
+      at: fakeNow + step,
+      interval: step
+    });
+    return id;
+  }
+
+  function fakeClearInterval(id) {
     timers.delete(id);
   }
 
@@ -306,8 +358,12 @@ function createHarness(options = {}) {
       if (!earliest) {
         break;
       }
-      timers.delete(earliest.id);
       fakeNow = earliest.at;
+      if (earliest.interval > 0) {
+        earliest.at = fakeNow + earliest.interval;
+      } else {
+        timers.delete(earliest.id);
+      }
       earliest.fn();
     }
     fakeNow = target;
@@ -321,6 +377,8 @@ function createHarness(options = {}) {
     "status-message",
     "session-meta",
     "controls-bar",
+    "subs-menu",
+    "subs-menu-status",
     "progress-fill",
     "time-label",
     "toast-banner",
@@ -335,6 +393,11 @@ function createHarness(options = {}) {
     "btn-stop",
     "btn-subs",
     "btn-diag",
+    "btn-sub-mode",
+    "btn-sub-size",
+    "btn-sub-offset-minus",
+    "btn-sub-offset-plus",
+    "btn-sub-close",
     "btn-diag-close",
     "btn-diag-reload"
   ];
@@ -344,7 +407,9 @@ function createHarness(options = {}) {
     elements[id] = makeElement(id);
   }
   elements["btn-start"].className = "tv-btn is-focused";
+  elements["sub-overlay"].className = "sub-size-m";
   elements["controls-bar"].style.display = "none";
+  elements["subs-menu"].style.display = "none";
   elements["diag-panel"].style.display = "none";
   elements["toast-banner"].style.display = "none";
   elements["initial-overlay"].style.display = "block";
@@ -478,6 +543,12 @@ function createHarness(options = {}) {
     getElementById(id) {
       return elements[id] || null;
     },
+    createElement(tag) {
+      return makeElement("", tag);
+    },
+    createTextNode(text) {
+      return makeTextNode(text);
+    },
     exitFullscreen() {
       exitFullscreenCalls += 1;
       doc.fullscreenElement = null;
@@ -509,6 +580,8 @@ function createHarness(options = {}) {
     XMLHttpRequest: FakeXMLHttpRequest,
     setTimeout: fakeSetTimeout,
     clearTimeout: fakeClearTimeout,
+    setInterval: fakeSetInterval,
+    clearInterval: fakeClearInterval,
     Date: FakeDate,
     navigator: {
       userAgent: opts.ua || "Mozilla/5.0 (SmartTV; LG NetCast)"
@@ -737,16 +810,15 @@ runTest("@sc-legacy-tv-web-client-08 Back (461/27/8) cierra diag, oculta barra y
   }
 });
 
-runTest("@sc-legacy-tv-web-client-09 Amarilla (405) muestra aviso inocuo sin abrir diag", () => {
+runTest("@sc-legacy-tv-web-client-09 Amarilla (405) alterna menu D-Pad de subtitulos sin abrir diag", () => {
   const h = createHarness({ initialSession: makeReadySession() });
   h.fireLoad();
   h.startPlaybackViaOk();
   h.triggerKey(405);
-  assert.equal(h.elements["toast-banner"].style.display, "block");
-  assert.equal(
-    h.elements["toast-banner"].textContent,
-    "Subtítulos disponibles en Next Increment"
-  );
+  assert.equal(h.elements["subs-menu"].style.display, "block");
+  assert.equal(h.elements["diag-panel"].style.display, "none");
+  h.triggerKey(405);
+  assert.equal(h.elements["subs-menu"].style.display, "none");
   assert.equal(h.elements["diag-panel"].style.display, "none");
 });
 
@@ -1052,6 +1124,241 @@ runTest("@sc-legacy-tv-web-client-19 ERR_NET_THROUGHPUT_STALL por espera continu
     1,
     "Tras playing estable, 2 eventos no deben alcanzar el umbral >= 3"
   );
+});
+
+// ---------------------------------------------------------------------------
+// (c) Pipeline dual de subtitulos ES5 (@sc-subtitles-dual-pipeline-11..14)
+// ---------------------------------------------------------------------------
+
+function makeSubsText(overlayEl) {
+  return overlayEl.childNodes
+    .map((n) => (n.nodeType === 3 ? n.textContent : (n.tagName === "BR" ? "\n" : "")))
+    .join("");
+}
+
+runTest("@sc-subtitles-dual-pipeline-11 anti-XSS en #sub-overlay sin innerHTML ni nodos <script>", () => {
+  assert.equal(/\.innerHTML\b/.test(scripts[2].body), false, "<script> #3 no debe usar innerHTML");
+
+  const payload = "<i>Hola</i><script>alert(1)</script>\nSegunda linea";
+  const h = createHarness({
+    initialSession: makeReadySession({
+      subs_json_url: "/media/sess-001/subs.json",
+      subs_vtt_url: "/media/sess-001/subs.vtt"
+    }),
+    xhrHandler(rec) {
+      if (rec.method === "GET" && rec.url === "/media/sess-001/subs.json") {
+        rec.readyState = 4;
+        rec.status = 200;
+        rec.responseText = JSON.stringify({
+          cues: [[1000, 4000, payload]]
+        });
+        if (rec.onreadystatechange) rec.onreadystatechange();
+      }
+    }
+  });
+  h.fireLoad();
+  h.startPlaybackViaOk();
+  h.video.currentTime = 2.0;
+  h.video.dispatchEvent("timeupdate");
+
+  const overlay = h.elements["sub-overlay"];
+  assert.equal(overlay.style.display, "block");
+  assert.equal(
+    overlay.childNodes.some((n) => n.nodeType === 1 && n.tagName === "SCRIPT"),
+    false,
+    "No debe crear nodos <script>"
+  );
+  assert.equal(
+    overlay.childNodes.some((n) => n.nodeType === 1 && n.tagName === "I"),
+    false,
+    "No debe interpretar etiquetas <i> como elementos DOM"
+  );
+  assert.equal(
+    overlay.childNodes.some((n) => n.nodeType === 1 && n.tagName === "BR"),
+    true,
+    "Debe representar saltos de linea con <br>"
+  );
+  assert.equal(makeSubsText(overlay), payload);
+});
+
+runTest("@sc-subtitles-dual-pipeline-12 busqueda binaria maxEndPrefix con cues largos solapados no contiguos en fullscreen #player-stage", () => {
+  const h = createHarness({
+    initialSession: makeReadySession({
+      subs_json_url: "/media/sess-001/subs.json",
+      subs_vtt_url: "/media/sess-001/subs.vtt"
+    }),
+    xhrHandler(rec) {
+      if (rec.method === "GET" && rec.url === "/media/sess-001/subs.json") {
+        rec.readyState = 4;
+        rec.status = 200;
+        rec.responseText = JSON.stringify({
+          cues: [
+            [1000, 10000, "Cue largo"],
+            [4000, 4500, "Cue corto 1"],
+            [5000, 6000, "Cue corto 2"]
+          ]
+        });
+        if (rec.onreadystatechange) rec.onreadystatechange();
+      }
+    }
+  });
+  h.fireLoad();
+  h.startPlaybackViaOk();
+  assert.equal(h.fsCalls.length, 1, "Fullscreen debe solicitarse sobre #player-stage");
+  h.document.fullscreenElement = h.stage;
+
+  // En t=5.5s, [1-10s] y [5-6s] estan activos (aunque [4-4.5s] en el medio ya termino)
+  h.video.currentTime = 5.5;
+  h.advanceTime(100);
+  const overlay = h.elements["sub-overlay"];
+  assert.equal(overlay.style.display, "block");
+  assert.equal(makeSubsText(overlay), "Cue largo\nCue corto 2");
+
+  // En t=4.2s, [1-10s] y [4-4.5s] estan activos
+  h.video.currentTime = 4.2;
+  h.video.dispatchEvent("timeupdate");
+  assert.equal(makeSubsText(overlay), "Cue largo\nCue corto 1");
+
+  // En t=11.0s, ningun cue activo -> se oculta #sub-overlay
+  h.video.currentTime = 11.0;
+  h.advanceTime(100);
+  assert.equal(overlay.style.display, "none");
+});
+
+runTest("@sc-subtitles-dual-pipeline-13 menu Amarilla 405 cambia tamano S-M-L, desfase +-0.5s y recarga VTT con offset_ms", () => {
+  const trackObj = { mode: "disabled" };
+  const h = createHarness({
+    initialSession: makeReadySession({
+      subs_json_url: "/media/sess-001/subs.json",
+      subs_vtt_url: "/media/sess-001/subs.vtt"
+    }),
+    videoOverrides: {
+      textTracks: [trackObj]
+    },
+    xhrHandler(rec) {
+      if (rec.method === "GET" && rec.url === "/media/sess-001/subs.json") {
+        rec.readyState = 4;
+        rec.status = 200;
+        rec.responseText = JSON.stringify({
+          cues: [[2000, 3000, "Hola mundo"]]
+        });
+        if (rec.onreadystatechange) rec.onreadystatechange();
+      }
+    }
+  });
+  h.fireLoad();
+  h.startPlaybackViaOk();
+  h.video.currentTime = 2.5;
+  h.video.dispatchEvent("timeupdate");
+  assert.equal(makeSubsText(h.elements["sub-overlay"]), "Hola mundo");
+
+  // Abrir menu D-Pad con Amarilla (405)
+  h.triggerKey(405);
+  assert.equal(h.elements["subs-menu"].style.display, "block");
+  assert.equal(h.elements["diag-panel"].style.display, "none");
+
+  // Navegar a Tamano (indice 1) y pulsar OK -> L -> S -> M
+  h.triggerKey(39);
+  h.triggerKey(13); // M -> L
+  assert.match(h.elements["sub-overlay"].className, /sub-size-l/);
+  assert.equal(h.elements["sub-overlay"].style.fontSize, "42px");
+  h.triggerKey(13); // L -> S
+  assert.match(h.elements["sub-overlay"].className, /sub-size-s/);
+  assert.equal(h.elements["sub-overlay"].style.fontSize, "24px");
+
+  // Ajustar desfase +0.5s (indice 3) -> en Overlay: nowMs = 2500 - 500 = 2000 (sigue visible)
+  h.triggerKey(39); // indice 2 (-0.5 s)
+  h.triggerKey(39); // indice 3 (+0.5 s)
+  h.triggerKey(13); // subOffsetMs = +500
+  assert.match(h.elements["subs-menu-status"].textContent, /\+0\.5 s/);
+  assert.equal(makeSubsText(h.elements["sub-overlay"]), "Hola mundo");
+
+  // Otro +0.5s -> subOffsetMs = +1000 -> nowMs = 1500 (fuera de [2000, 3000])
+  h.triggerKey(13);
+  assert.match(h.elements["subs-menu-status"].textContent, /\+1\.0 s/);
+  assert.equal(h.elements["sub-overlay"].style.display, "none");
+
+  // Volver a Modo (indice 0) y conmutar a <track>
+  h.triggerKey(37);
+  h.triggerKey(37);
+  h.triggerKey(37);
+  h.triggerKey(13);
+  assert.equal(trackObj.mode, "showing");
+  assert.equal(h.elements["sub-overlay"].style.display, "none");
+  let trackEls = h.video.childNodes.filter((n) => n.tagName === "TRACK");
+  assert.equal(trackEls.length, 1);
+  assert.equal(trackEls[0].getAttribute("src"), "/media/sess-001/subs.vtt?offset_ms=1000");
+
+  // Cambiar desfase -0.5s en modo <track> -> recarga <track> con ?offset_ms=500
+  h.triggerKey(39);
+  h.triggerKey(39);
+  h.triggerKey(13);
+  trackEls = h.video.childNodes.filter((n) => n.tagName === "TRACK");
+  assert.equal(trackEls.length, 1);
+  assert.equal(trackEls[0].getAttribute("src"), "/media/sess-001/subs.vtt?offset_ms=500");
+
+  // Cerrar con Back (461) sin afectar diag-panel
+  h.triggerKey(461);
+  assert.equal(h.elements["subs-menu"].style.display, "none");
+});
+
+runTest("@sc-subtitles-dual-pipeline-14 conmutacion a <track> sin soporte revierte a #sub-overlay y emite ERR_SUB_TRACK_IGNORED_BY_TV", () => {
+  // Caso A: video.textTracks vacio
+  const hEmpty = createHarness({
+    initialSession: makeReadySession({
+      subs_json_url: "/media/sess-001/subs.json",
+      subs_vtt_url: "/media/sess-001/subs.vtt"
+    }),
+    videoOverrides: { textTracks: [] },
+    xhrHandler(rec) {
+      if (rec.method === "GET" && rec.url === "/media/sess-001/subs.json") {
+        rec.readyState = 4;
+        rec.status = 200;
+        rec.responseText = JSON.stringify({ cues: [[0, 5000, "Fallback visible"]] });
+        if (rec.onreadystatechange) rec.onreadystatechange();
+      }
+    }
+  });
+  hEmpty.fireLoad();
+  hEmpty.startPlaybackViaOk();
+  hEmpty.video.currentTime = 1.0;
+  hEmpty.video.dispatchEvent("timeupdate");
+
+  hEmpty.triggerKey(405);
+  hEmpty.triggerKey(13); // btn-sub-mode -> intentar <track>
+  assert.equal(hEmpty.elements["sub-overlay"].style.display, "block");
+  assert.equal(makeSubsText(hEmpty.elements["sub-overlay"]), "Fallback visible");
+  const errsEmpty = hEmpty.xhrRequests.filter((r) => r.body && r.body.code === "ERR_SUB_TRACK_IGNORED_BY_TV");
+  assert.equal(errsEmpty.length, 1);
+
+  // Caso B: track.mode setter ignora "showing" y se queda en "disabled"
+  const stubbornTrack = {
+    get mode() { return "disabled"; },
+    set mode(_v) {}
+  };
+  const hStubborn = createHarness({
+    initialSession: makeReadySession({
+      subs_json_url: "/media/sess-001/subs.json",
+      subs_vtt_url: "/media/sess-001/subs.vtt"
+    }),
+    videoOverrides: { textTracks: [stubbornTrack] },
+    xhrHandler(rec) {
+      if (rec.method === "GET" && rec.url === "/media/sess-001/subs.json") {
+        rec.readyState = 4;
+        rec.status = 200;
+        rec.responseText = JSON.stringify({ cues: [[0, 5000, "Sigue en overlay"]] });
+        if (rec.onreadystatechange) rec.onreadystatechange();
+      }
+    }
+  });
+  hStubborn.fireLoad();
+  hStubborn.startPlaybackViaOk();
+  hStubborn.video.currentTime = 1.0;
+  hStubborn.video.dispatchEvent("webkitbeginfullscreen");
+  assert.equal(hStubborn.elements["sub-overlay"].style.display, "block");
+  assert.equal(makeSubsText(hStubborn.elements["sub-overlay"]), "Sigue en overlay");
+  const errsStubborn = hStubborn.xhrRequests.filter((r) => r.body && r.body.code === "ERR_SUB_TRACK_IGNORED_BY_TV");
+  assert.equal(errsStubborn.length, 1);
 });
 
 console.log(`ALL ${passed} TESTS PASSED`);

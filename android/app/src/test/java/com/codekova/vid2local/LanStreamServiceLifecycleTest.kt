@@ -64,6 +64,7 @@ class LanStreamServiceLifecycleTest {
         var stopServerCalls: Int = 0
         var lastLoadMediaArgs: LoadMediaArgs? = null
         var loadMediaResponse: String = """{"ok":true,"session_id":"s1","mode":"direct"}"""
+        var throwOnLoadMedia: RuntimeException? = null
         var startServerResponse: String = """{"ok":true,"bound_port":8080}"""
         var snapshotResponse: String = """{"last_http_activity_epoch_ms":0}"""
         val recordedEvents: MutableList<Triple<String, String, String>> = mutableListOf()
@@ -92,6 +93,7 @@ class LanStreamServiceLifecycleTest {
             subFileName: String?
         ): String {
             lastLoadMediaArgs = LoadMediaArgs(videoFd, fileName, subFd, subFileName)
+            throwOnLoadMedia?.let { throw it }
             return loadMediaResponse
         }
 
@@ -137,7 +139,8 @@ class LanStreamServiceLifecycleTest {
         val monitor: FakeNetworkMonitor,
         val clock: FakeClock,
         val controller: LanStreamServiceController,
-        val counters: Counters
+        val counters: Counters,
+        val closedRawFds: MutableList<Int>
     )
 
     private class Counters {
@@ -152,6 +155,7 @@ class LanStreamServiceLifecycleTest {
         val clock = FakeClock(100_000L)
         val monitor = FakeNetworkMonitor()
         val counters = Counters()
+        val closedRawFds = mutableListOf<Int>()
         val lockManager = WakeAndWifiLockManager(wake, wifi, clock)
         val controller = LanStreamServiceController(
             engine = engine,
@@ -159,9 +163,10 @@ class LanStreamServiceLifecycleTest {
             lockManager = lockManager,
             networkMonitor = monitor,
             repostNotification = { counters.repostCount++ },
-            stopSelfAction = { counters.stopSelfCount++ }
+            stopSelfAction = { counters.stopSelfCount++ },
+            closeRawFd = { fd -> closedRawFds.add(fd) }
         )
-        return Harness(engine, wake, wifi, monitor, clock, controller, counters)
+        return Harness(engine, wake, wifi, monitor, clock, controller, counters, closedRawFds)
     }
 
     @Test
@@ -232,6 +237,97 @@ class LanStreamServiceLifecycleTest {
             h.engine.lastLoadMediaArgs
         )
         assertTrue(h.wakeLock.held)
+    }
+
+    @Test
+    fun loadMediaTransfersBothVideoAndSubtitleOwnership() {
+        val h = createHarness(preInitialized = true)
+        val videoPfd = FakeDetachableFd(fdValue = 99)
+        val subPfd = FakeDetachableFd(fdValue = 105)
+
+        val result = h.controller.loadMedia(videoPfd, "movie.mp4", subPfd, "movie.es.srt")
+
+        assertTrue(result.contains(""""ok":true"""))
+        assertTrue(videoPfd.detached)
+        assertFalse(videoPfd.closed)
+        assertTrue(subPfd.detached)
+        assertFalse(subPfd.closed)
+        assertTrue(h.closedRawFds.isEmpty())
+        assertEquals(
+            FakeEngine.LoadMediaArgs(
+                videoFd = 99,
+                fileName = "movie.mp4",
+                subFd = 105,
+                subFileName = "movie.es.srt"
+            ),
+            h.engine.lastLoadMediaArgs
+        )
+        assertTrue(h.wakeLock.held)
+    }
+
+    @Test
+    fun loadMediaBeforeInitClosesBothPfdsWithoutDetaching() {
+        val h = createHarness(preInitialized = false)
+        val videoPfd = FakeDetachableFd(fdValue = 77)
+        val subPfd = FakeDetachableFd(fdValue = 78)
+
+        val result = h.controller.loadMedia(videoPfd, "movie.mp4", subPfd, "movie.srt")
+
+        assertTrue(result.contains(LanStreamConstants.ERR_INTERNAL))
+        assertFalse(videoPfd.detached)
+        assertTrue(videoPfd.closed)
+        assertFalse(subPfd.detached)
+        assertTrue(subPfd.closed)
+        assertTrue(h.closedRawFds.isEmpty())
+        assertNull(h.engine.lastLoadMediaArgs)
+    }
+
+    @Test
+    fun loadMediaWithNullVideoPfdClosesSubPfd() {
+        val h = createHarness(preInitialized = true)
+        val subPfd = FakeDetachableFd(fdValue = 88)
+
+        val result = h.controller.loadMedia(null, "movie.mp4", subPfd, "movie.srt")
+
+        assertTrue(result.contains(LanStreamConstants.ERR_SAF_OPEN_FAILED))
+        assertFalse(subPfd.detached)
+        assertTrue(subPfd.closed)
+        assertTrue(h.closedRawFds.isEmpty())
+        assertNull(h.engine.lastLoadMediaArgs)
+    }
+
+    @Test
+    fun loadMediaClosesDetachedVideoFdWhenSubDetachThrows() {
+        val h = createHarness(preInitialized = true)
+        val videoPfd = FakeDetachableFd(fdValue = 111)
+        val subPfd = FakeDetachableFd(fdValue = 112, throwOnDetach = true)
+
+        val result = h.controller.loadMedia(videoPfd, "movie.mp4", subPfd, "movie.srt")
+
+        assertTrue(result.contains(LanStreamConstants.ERR_SAF_OPEN_FAILED))
+        assertTrue(videoPfd.detached)
+        assertFalse(videoPfd.closed)
+        assertFalse(subPfd.detached)
+        assertTrue(subPfd.closed)
+        assertEquals(listOf(111), h.closedRawFds)
+        assertNull(h.engine.lastLoadMediaArgs)
+    }
+
+    @Test
+    fun loadMediaClosesBothDetachedRawFdsWhenEngineLoadMediaThrows() {
+        val h = createHarness(preInitialized = true)
+        h.engine.throwOnLoadMedia = RuntimeException("jni boom")
+        val videoPfd = FakeDetachableFd(fdValue = 201)
+        val subPfd = FakeDetachableFd(fdValue = 202)
+
+        val result = h.controller.loadMedia(videoPfd, "movie.mp4", subPfd, "movie.srt")
+
+        assertTrue(result.contains(LanStreamConstants.ERR_SAF_OPEN_FAILED))
+        assertTrue(videoPfd.detached)
+        assertTrue(subPfd.detached)
+        assertFalse(videoPfd.closed)
+        assertFalse(subPfd.closed)
+        assertEquals(listOf(201, 202), h.closedRawFds)
     }
 
     @Test
