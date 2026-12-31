@@ -4,14 +4,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Semaphore;
 
+pub mod fmp4_progressive;
 pub mod http_server;
 pub mod jni_bridge;
+pub mod mkv_demux;
 pub mod mp4_inspector;
+pub mod mpegts_mux;
 pub mod saf_io;
 pub mod subtitles;
 pub mod telemetry_ring;
 pub mod types;
 pub mod virtual_faststart;
+pub mod virtual_hls;
 
 pub use http_server::HttpServerController;
 pub use jni_bridge::{
@@ -31,6 +35,7 @@ pub struct EngineRuntime {
     pub telemetry: Arc<TelemetryRing>,
     pub pool: Arc<ChunkPool>,
     pub media_sem: Arc<Semaphore>,
+    pub hls_remux_sem: Arc<Semaphore>,
     pub server_control: OnceLock<Arc<dyn ServerControlPort>>,
 }
 
@@ -50,6 +55,7 @@ impl EngineRuntime {
             telemetry: Arc::new(TelemetryRing::new()),
             pool: Arc::new(ChunkPool::new()),
             media_sem: Arc::new(Semaphore::new(MAX_MEDIA_CONNS)),
+            hls_remux_sem: Arc::new(Semaphore::new(MAX_HLS_REMUX_CONNS)),
             server_control: OnceLock::new(),
         };
         let _ = runtime

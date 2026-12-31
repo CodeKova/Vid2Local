@@ -1,15 +1,19 @@
 use std::fs::File;
+use std::io;
 use std::net::IpAddr;
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
 
 use crate::saf_io::OwnedSafPair;
 use crate::types::{
-    ActiveSession, ErrorCode, EventLevel, LoadMediaResponse, MediaInspection, SessionState,
-    StartServerResponse, SubtitleDocument, WarningDto,
+    ActiveSession, ErrorCode, EventLevel, LoadMediaResponse, MediaInspection, MediaMode,
+    MkvMetadata, MkvSession, SessionPayload, SessionState, StartServerResponse, SubtitleDocument,
+    VirtualFileLayout, WarnCode, WarningDto,
 };
 
 const START_SERVER_ERR_FALLBACK: &str =
@@ -76,12 +80,60 @@ pub fn core_load_media(
     core_load_media_with_pair(saf_pair, file_name, sub_file_name)
 }
 
+enum EmbeddedSubtitleSource<'a> {
+    Mp4Tx3g(&'a MediaInspection),
+    MkvText {
+        file: Arc<File>,
+        file_size: u64,
+        metadata: &'a MkvMetadata,
+    },
+}
+
+fn read_magic_prefix(file: &File, out: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match file.read_at(out, 0) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+fn error_code_from_str(code: &str) -> ErrorCode {
+    match code {
+        "ERR_SAF_FD_NOT_REGULAR" => ErrorCode::ErrSafFdNotRegular,
+        "ERR_MEDIA_CONTAINER_UNSUPPORTED" => ErrorCode::ErrMediaContainerUnsupported,
+        "ERR_MEDIA_MP4_MOOV_TOO_LARGE" => ErrorCode::ErrMediaMp4MoovTooLarge,
+        "ERR_MEDIA_MP4_PARSE_FAILED" => ErrorCode::ErrMediaMp4ParseFailed,
+        "ERR_MEDIA_MKV_NO_CUES" => ErrorCode::ErrMediaMkvNoCues,
+        "ERR_MEDIA_MKV_PARSE_FAILED" => ErrorCode::ErrMediaMkvParseFailed,
+        "ERR_MEDIA_MKV_SEGMENT_TOO_LARGE" => ErrorCode::ErrMediaMkvSegmentTooLarge,
+        "ERR_MEDIA_VIDEO_CODEC_UNSUPPORTED" => ErrorCode::ErrMediaVideoCodecUnsupported,
+        "ERR_MEDIA_AUDIO_CODEC_UNSUPPORTED" => ErrorCode::ErrMediaAudioCodecUnsupported,
+        "ERR_SUB_TOO_LARGE" => ErrorCode::ErrSubTooLarge,
+        "ERR_SUB_ENCODING_FALLBACK" => ErrorCode::ErrSubEncodingFallback,
+        "ERR_SUB_PARSE_EMPTY" => ErrorCode::ErrSubParseEmpty,
+        "ERR_SUB_IMAGE_FORMAT_UNSUPPORTED" => ErrorCode::ErrSubImageFormatUnsupported,
+        "ERR_HTTP_PORT_EXHAUSTED" => ErrorCode::ErrHttpPortExhausted,
+        "ERR_HTTP_MAX_CONNS" => ErrorCode::ErrHttpMaxConns,
+        "CLIENT_SEEK_ABORT" => ErrorCode::ClientSeekAbort,
+        _ => ErrorCode::ErrInternal,
+    }
+}
+
 fn load_subtitles_non_fatal(
     sub_file: Option<Arc<File>>,
     sub_file_name: Option<&str>,
     video_file: &File,
-    inspection: &MediaInspection,
+    embedded: EmbeddedSubtitleSource<'_>,
 ) -> (Option<Arc<SubtitleDocument>>, Vec<WarningDto>) {
+    let (nominal_fps_milli, is_vfr) = match &embedded {
+        EmbeddedSubtitleSource::Mp4Tx3g(inspection) => {
+            (inspection.nominal_fps_milli, inspection.is_vfr)
+        }
+        EmbeddedSubtitleSource::MkvText { .. } => (None, false),
+    };
+
     if let Some(sf) = sub_file {
         let read_res = crate::subtitles::read_bounded_subtitle(&*sf);
         drop(sf);
@@ -100,8 +152,8 @@ fn load_subtitles_non_fatal(
         return match crate::subtitles::normalize_subtitle_bytes(
             &raw,
             sub_file_name,
-            inspection.nominal_fps_milli,
-            inspection.is_vfr,
+            nominal_fps_milli,
+            is_vfr,
         ) {
             Ok(res) => (Some(Arc::new(res.document)), res.warnings),
             Err(err_dto) => (
@@ -114,34 +166,60 @@ fn load_subtitles_non_fatal(
         };
     }
 
-    if let Some(track) = crate::mp4_inspector::select_preferred_tx3g_track(&inspection.tx3g_tracks) {
-        let srt_bytes = match crate::mp4_inspector::extract_tx3g_track_as_srt(video_file, track) {
-            Ok(bytes) => bytes,
-            Err(err_dto) => {
-                return (
+    match embedded {
+        EmbeddedSubtitleSource::Mp4Tx3g(inspection) => {
+            if let Some(track) =
+                crate::mp4_inspector::select_preferred_tx3g_track(&inspection.tx3g_tracks)
+            {
+                let srt_bytes =
+                    match crate::mp4_inspector::extract_tx3g_track_as_srt(video_file, track) {
+                        Ok(bytes) => bytes,
+                        Err(err_dto) => {
+                            return (
+                                None,
+                                vec![WarningDto {
+                                    code: err_dto.code,
+                                    detail: err_dto.detail,
+                                }],
+                            );
+                        }
+                    };
+                return match crate::subtitles::normalize_subtitle_bytes(
+                    &srt_bytes,
                     None,
-                    vec![WarningDto {
-                        code: err_dto.code,
-                        detail: err_dto.detail,
-                    }],
-                );
+                    inspection.nominal_fps_milli,
+                    inspection.is_vfr,
+                ) {
+                    Ok(res) => (Some(Arc::new(res.document)), res.warnings),
+                    Err(err_dto) => (
+                        None,
+                        vec![WarningDto {
+                            code: err_dto.code,
+                            detail: err_dto.detail,
+                        }],
+                    ),
+                };
             }
-        };
-        return match crate::subtitles::normalize_subtitle_bytes(
-            &srt_bytes,
-            None,
-            inspection.nominal_fps_milli,
-            inspection.is_vfr,
-        ) {
-            Ok(res) => (Some(Arc::new(res.document)), res.warnings),
-            Err(err_dto) => (
-                None,
-                vec![WarningDto {
-                    code: err_dto.code,
-                    detail: err_dto.detail,
-                }],
-            ),
-        };
+        }
+        EmbeddedSubtitleSource::MkvText {
+            file,
+            file_size,
+            metadata,
+        } => {
+            match crate::mkv_demux::extract_embedded_subtitle(file, file_size, metadata) {
+                Ok(Some(res)) => return (Some(Arc::new(res.document)), res.warnings),
+                Ok(None) => {}
+                Err(err_dto) => {
+                    return (
+                        None,
+                        vec![WarningDto {
+                            code: err_dto.code,
+                            detail: err_dto.detail,
+                        }],
+                    );
+                }
+            }
+        }
     }
 
     (None, Vec::new())
@@ -166,55 +244,181 @@ fn core_load_media_with_pair(
         }
     };
 
-    let inspection = match crate::mp4_inspector::inspect_mp4(&file, file_size, file_name) {
-        Ok(i) => i,
-        Err((code, msg)) => {
-            rt.telemetry.record(EventLevel::Warn, code.as_str(), &msg);
-            return LoadMediaResponse::err(code, msg);
+    let mut magic = [0u8; 4];
+    let magic_len = match read_magic_prefix(&file, &mut magic) {
+        Ok(n) => n,
+        Err(e) => {
+            let msg = format!("failed reading container magic bytes: {e}");
+            rt.telemetry
+                .record(EventLevel::Warn, ErrorCode::ErrMediaContainerUnsupported.as_str(), &msg);
+            return LoadMediaResponse::err(ErrorCode::ErrMediaContainerUnsupported, msg);
         }
     };
 
-    let layout = match crate::virtual_faststart::build_layout(Arc::clone(&file), &inspection) {
-        Ok(l) => l,
-        Err((code, msg)) => {
-            rt.telemetry.record(EventLevel::Warn, code.as_str(), &msg);
-            return LoadMediaResponse::err(code, msg);
+    let is_mkv = crate::mkv_demux::is_ebml_magic(&magic[..magic_len]);
+
+    let (active_session, mode, codec_summary, session_id) = if is_mkv {
+        let metadata = match crate::mkv_demux::inspect_mkv(Arc::clone(&file), file_size) {
+            Ok(m) => m,
+            Err(err_dto) => {
+                let code = error_code_from_str(&err_dto.code);
+                rt.telemetry
+                    .record(EventLevel::Warn, &err_dto.code, &err_dto.detail);
+                return LoadMediaResponse::err(code, err_dto.detail);
+            }
+        };
+
+        let (subtitles, sub_warnings) = load_subtitles_non_fatal(
+            sub_file,
+            sub_file_name,
+            &file,
+            EmbeddedSubtitleSource::MkvText {
+                file: Arc::clone(&file),
+                file_size,
+                metadata: &metadata,
+            },
+        );
+
+        let session_id = match generate_session_id() {
+            Ok(sid) => sid,
+            Err((code, msg)) => {
+                rt.telemetry.record(EventLevel::Error, code.as_str(), &msg);
+                return LoadMediaResponse::err(code, msg);
+            }
+        };
+
+        let segments = crate::virtual_hls::build_hls_segments(&metadata);
+        let has_cues = !metadata.cues.is_empty();
+        let mode = if has_cues {
+            MediaMode::VirtualHlsV3
+        } else {
+            MediaMode::Fmp4Progressive
+        };
+        let codec_summary = metadata.codec_summary.clone();
+        let pending_probe_reason = metadata.pending_probe_reason.clone();
+        let needs_ac3_check = metadata.needs_ac3_check;
+        let needs_eac3_check = metadata.needs_eac3_check;
+        let needs_hevc_check = metadata.needs_hevc_check;
+        let needs_vp9_check = metadata.needs_vp9_check;
+
+        warnings.extend(metadata.warnings.iter().cloned());
+        warnings.extend(sub_warnings);
+
+        let pending_code = WarnCode::WarnPendingCapabilityProbe.as_str();
+        if (needs_ac3_check || needs_eac3_check || needs_hevc_check || needs_vp9_check)
+            && !warnings.iter().any(|w| w.code == pending_code)
+        {
+            warnings.push(WarningDto::new(
+                WarnCode::WarnPendingCapabilityProbe,
+                pending_probe_reason
+                    .clone()
+                    .unwrap_or_else(|| "pending TV browser capability probe".to_string()),
+            ));
         }
-    };
 
-    let (subtitles, sub_warnings) =
-        load_subtitles_non_fatal(sub_file, sub_file_name, &file, &inspection);
-
-    let session_id = match generate_session_id() {
-        Ok(sid) => sid,
-        Err((code, msg)) => {
-            rt.telemetry.record(EventLevel::Error, code.as_str(), &msg);
-            return LoadMediaResponse::err(code, msg);
+        for w in &warnings {
+            let level = if w.code == ErrorCode::ErrMediaMkvNoCues.as_str() {
+                EventLevel::Error
+            } else {
+                EventLevel::Warn
+            };
+            rt.telemetry.record(level, &w.code, &w.detail);
         }
-    };
 
-    warnings.extend(inspection.warnings);
-    warnings.extend(sub_warnings);
-    for w in &warnings {
-        rt.telemetry.record(EventLevel::Warn, &w.code, &w.detail);
-    }
+        let compat_layout = VirtualFileLayout {
+            mode,
+            segment0: Bytes::new(),
+            file: Arc::clone(&file),
+            segment1_start: 0,
+            segment1_end: file_size,
+            virtual_len: file_size,
+        };
 
-    let mode = layout.mode;
-    let codec_summary = inspection.codec_summary.clone();
-    let active_session = ActiveSession {
-        session_id: session_id.clone(),
-        layout,
-        codec_summary: codec_summary.clone(),
-        warnings: warnings.clone(),
-        pending_probe_reason: inspection.pending_probe_reason,
-        state: SessionState::LoadedProvisional,
-        error: None,
-        negotiated_ua: None,
-        needs_ac3_check: inspection.needs_ac3_check,
-        needs_eac3_check: inspection.needs_eac3_check,
-        needs_hevc_check: inspection.needs_hevc_check,
-        needs_vp9_check: inspection.needs_vp9_check,
-        subtitles,
+        let mkv_session = Arc::new(MkvSession {
+            file,
+            file_size,
+            metadata,
+            segments,
+            has_cues,
+            codec_summary: codec_summary.clone(),
+        });
+
+        let active_session = ActiveSession {
+            session_id: session_id.clone(),
+            layout: compat_layout,
+            payload: SessionPayload::Mkv(mkv_session),
+            codec_summary: codec_summary.clone(),
+            warnings: warnings.clone(),
+            pending_probe_reason,
+            state: SessionState::LoadedProvisional,
+            error: None,
+            negotiated_ua: None,
+            needs_ac3_check,
+            needs_eac3_check,
+            needs_hevc_check,
+            needs_vp9_check,
+            subtitles,
+        };
+
+        (active_session, mode, codec_summary, session_id)
+    } else {
+        let inspection = match crate::mp4_inspector::inspect_mp4(&file, file_size, file_name) {
+            Ok(i) => i,
+            Err((code, msg)) => {
+                rt.telemetry.record(EventLevel::Warn, code.as_str(), &msg);
+                return LoadMediaResponse::err(code, msg);
+            }
+        };
+
+        let layout = match crate::virtual_faststart::build_layout(Arc::clone(&file), &inspection) {
+            Ok(l) => l,
+            Err((code, msg)) => {
+                rt.telemetry.record(EventLevel::Warn, code.as_str(), &msg);
+                return LoadMediaResponse::err(code, msg);
+            }
+        };
+
+        let (subtitles, sub_warnings) = load_subtitles_non_fatal(
+            sub_file,
+            sub_file_name,
+            &file,
+            EmbeddedSubtitleSource::Mp4Tx3g(&inspection),
+        );
+
+        let session_id = match generate_session_id() {
+            Ok(sid) => sid,
+            Err((code, msg)) => {
+                rt.telemetry.record(EventLevel::Error, code.as_str(), &msg);
+                return LoadMediaResponse::err(code, msg);
+            }
+        };
+
+        warnings.extend(inspection.warnings);
+        warnings.extend(sub_warnings);
+        for w in &warnings {
+            rt.telemetry.record(EventLevel::Warn, &w.code, &w.detail);
+        }
+
+        let mode = layout.mode;
+        let codec_summary = inspection.codec_summary.clone();
+        let active_session = ActiveSession {
+            session_id: session_id.clone(),
+            layout: layout.clone(),
+            payload: SessionPayload::Mp4(layout),
+            codec_summary: codec_summary.clone(),
+            warnings: warnings.clone(),
+            pending_probe_reason: inspection.pending_probe_reason,
+            state: SessionState::LoadedProvisional,
+            error: None,
+            negotiated_ua: None,
+            needs_ac3_check: inspection.needs_ac3_check,
+            needs_eac3_check: inspection.needs_eac3_check,
+            needs_hevc_check: inspection.needs_hevc_check,
+            needs_vp9_check: inspection.needs_vp9_check,
+            subtitles,
+        };
+
+        (active_session, mode, codec_summary, session_id)
     };
 
     // Atomic session swap: previous session remains untouched on any error above.

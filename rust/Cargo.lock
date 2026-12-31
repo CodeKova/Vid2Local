@@ -917,6 +917,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
+name = "matroska-demuxer"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5b098392ed5d11731f526fe0c5f4bd807488f964754e3a0a7b84dc735272da"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1648,6 +1654,7 @@ dependencies = [
  "hyper-util",
  "jni",
  "log",
+ "matroska-demuxer",
  "serde",
  "serde_json",
  "shiguredo_mp4",

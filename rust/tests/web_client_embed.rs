@@ -9,8 +9,8 @@ use bytes::Bytes;
 use lanstream::{
     core_init, core_poll_telemetry_snapshot, core_start_server, core_stop_server,
     core_unload_media, runtime, ActiveSession, ErrorCode, ErrorDto, MediaMode, ProbeResponse,
-    SessionDto, SessionState, TelemetrySnapshot, VirtualFileLayout, WarnCode, WarningDto,
-    EMBEDDED_INDEX_HTML, INDEX_SESSION_PLACEHOLDER,
+    SessionDto, SessionPayload, SessionState, TelemetrySnapshot, VirtualFileLayout, WarnCode,
+    WarningDto, EMBEDDED_INDEX_HTML, INDEX_SESSION_PLACEHOLDER,
 };
 use tempfile::NamedTempFile;
 
@@ -178,7 +178,8 @@ fn make_synthetic_session(
     };
     let session = ActiveSession {
         session_id: session_id.to_string(),
-        layout,
+        layout: layout.clone(),
+        payload: SessionPayload::Mp4(layout),
         codec_summary: codec_summary.to_string(),
         warnings,
         pending_probe_reason: None,

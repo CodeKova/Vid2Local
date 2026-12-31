@@ -15,6 +15,9 @@ pub const CHUNK_POOL_SLOTS: usize = 12;
 pub const TELEMETRY_RING_CAPACITY: usize = 500;
 pub const TELEMETRY_DETAIL_MAX_BYTES: usize = 2_048;
 pub const PROBE_TTL_MS: u64 = 600_000;
+pub const MAX_HLS_REMUX_CONNS: usize = 2;
+pub const HLS_REMUX_QUEUE_TIMEOUT_SECS: u64 = 10;
+pub const MAX_HLS_SEGMENT_RAM_BYTES: usize = 15_728_640;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ErrorCode {
@@ -26,6 +29,12 @@ pub enum ErrorCode {
     ErrMediaMp4MoovTooLarge,
     #[serde(rename = "ERR_MEDIA_MP4_PARSE_FAILED")]
     ErrMediaMp4ParseFailed,
+    #[serde(rename = "ERR_MEDIA_MKV_NO_CUES")]
+    ErrMediaMkvNoCues,
+    #[serde(rename = "ERR_MEDIA_MKV_PARSE_FAILED")]
+    ErrMediaMkvParseFailed,
+    #[serde(rename = "ERR_MEDIA_MKV_SEGMENT_TOO_LARGE")]
+    ErrMediaMkvSegmentTooLarge,
     #[serde(rename = "ERR_MEDIA_VIDEO_CODEC_UNSUPPORTED")]
     ErrMediaVideoCodecUnsupported,
     #[serde(rename = "ERR_MEDIA_AUDIO_CODEC_UNSUPPORTED")]
@@ -55,6 +64,9 @@ impl ErrorCode {
             Self::ErrMediaContainerUnsupported => "ERR_MEDIA_CONTAINER_UNSUPPORTED",
             Self::ErrMediaMp4MoovTooLarge => "ERR_MEDIA_MP4_MOOV_TOO_LARGE",
             Self::ErrMediaMp4ParseFailed => "ERR_MEDIA_MP4_PARSE_FAILED",
+            Self::ErrMediaMkvNoCues => "ERR_MEDIA_MKV_NO_CUES",
+            Self::ErrMediaMkvParseFailed => "ERR_MEDIA_MKV_PARSE_FAILED",
+            Self::ErrMediaMkvSegmentTooLarge => "ERR_MEDIA_MKV_SEGMENT_TOO_LARGE",
             Self::ErrMediaVideoCodecUnsupported => "ERR_MEDIA_VIDEO_CODEC_UNSUPPORTED",
             Self::ErrMediaAudioCodecUnsupported => "ERR_MEDIA_AUDIO_CODEC_UNSUPPORTED",
             Self::ErrSubTooLarge => "ERR_SUB_TOO_LARGE",
@@ -149,6 +161,12 @@ pub enum MediaMode {
     DirectMp4,
     #[serde(rename = "virtual_faststart_mp4")]
     VirtualFaststartMp4,
+    #[serde(rename = "virtual_hls_v3")]
+    VirtualHlsV3,
+    #[serde(rename = "direct_mkv")]
+    DirectMkv,
+    #[serde(rename = "fmp4_progressive")]
+    Fmp4Progressive,
 }
 
 impl MediaMode {
@@ -156,6 +174,9 @@ impl MediaMode {
         match self {
             Self::DirectMp4 => "direct_mp4",
             Self::VirtualFaststartMp4 => "virtual_faststart_mp4",
+            Self::VirtualHlsV3 => "virtual_hls_v3",
+            Self::DirectMkv => "direct_mkv",
+            Self::Fmp4Progressive => "fmp4_progressive",
         }
     }
 }
@@ -234,6 +255,18 @@ pub struct SessionDto {
     pub codec_summary: Option<String>,
     pub warnings: Vec<WarningDto>,
     pub error: Option<ErrorDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_time_offset_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_cues: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mkv_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hls_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fmp4_url: Option<String>,
 }
 
 impl SessionDto {
@@ -249,6 +282,12 @@ impl SessionDto {
             codec_summary: None,
             warnings: Vec::new(),
             error: None,
+            base_time_offset_ms: None,
+            duration_ms: None,
+            has_cues: None,
+            mkv_url: None,
+            hls_url: None,
+            fmp4_url: None,
         }
     }
 }
@@ -566,10 +605,114 @@ pub struct Mp4Tx3gTrackInfo {
     pub sample_times_ms: Vec<(u64, u64)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MkvAudioCodec {
+    AacLc,
+    Mp3,
+    Ac3,
+    Eac3,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvHeaderStripping {
+    pub prefix: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvCuePoint {
+    pub time_ns: u64,
+    pub cluster_pos: u64,
+    pub relative_pos: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvEmbeddedSubtitle {
+    pub track_number: u64,
+    pub codec_id: String,
+    pub language: Option<String>,
+    pub codec_private: Vec<u8>,
+    pub header_stripping: Option<MkvHeaderStripping>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvVideoTrackInfo {
+    pub track_number: u64,
+    pub codec_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub profile_idc: u8,
+    pub level_idc: u8,
+    pub nal_length_size: u8,
+    pub sps_list: Vec<Vec<u8>>,
+    pub pps_list: Vec<Vec<u8>>,
+    pub max_num_reorder_frames: Option<u8>,
+    pub avcc_raw: Vec<u8>,
+    pub header_stripping: Option<MkvHeaderStripping>,
+    pub default_duration_ns: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvAudioTrackInfo {
+    pub track_number: u64,
+    pub codec: MkvAudioCodec,
+    pub codec_id: String,
+    pub language: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub audio_specific_config: Vec<u8>,
+    pub sampling_frequency_index: Option<u8>,
+    pub header_stripping: Option<MkvHeaderStripping>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MkvMetadata {
+    pub timestamp_scale_ns: u64,
+    pub duration_ms: Option<u64>,
+    pub video: MkvVideoTrackInfo,
+    pub audio: Option<MkvAudioTrackInfo>,
+    pub cues: Vec<MkvCuePoint>,
+    pub embedded_subtitle: Option<MkvEmbeddedSubtitle>,
+    pub warnings: Vec<WarningDto>,
+    pub codec_summary: String,
+    pub needs_ac3_check: bool,
+    pub needs_eac3_check: bool,
+    pub needs_hevc_check: bool,
+    pub needs_vp9_check: bool,
+    pub pending_probe_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsSegmentSpec {
+    pub index: u32,
+    pub start_time_ns: u64,
+    pub end_time_ns: u64,
+    pub duration_ms: u64,
+    pub start_cluster_pos: u64,
+    pub end_cluster_pos: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MkvSession {
+    pub file: Arc<File>,
+    pub file_size: u64,
+    pub metadata: MkvMetadata,
+    pub segments: Vec<HlsSegmentSpec>,
+    pub has_cues: bool,
+    pub codec_summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionPayload {
+    Mp4(VirtualFileLayout),
+    Mkv(Arc<MkvSession>),
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
     pub session_id: String,
+    /// Kept alongside `payload` for backwards compatibility with protected BDD tests (`tests/bdd/steps.rs:113`).
     pub layout: VirtualFileLayout,
+    pub payload: SessionPayload,
     pub codec_summary: String,
     pub warnings: Vec<WarningDto>,
     pub pending_probe_reason: Option<String>,
@@ -584,24 +727,84 @@ pub struct ActiveSession {
 }
 
 impl ActiveSession {
+    pub fn mp4_layout(&self) -> Option<&VirtualFileLayout> {
+        match &self.payload {
+            SessionPayload::Mp4(layout) => Some(layout),
+            SessionPayload::Mkv(_) => None,
+        }
+    }
+
+    pub fn mkv_session(&self) -> Option<&Arc<MkvSession>> {
+        match &self.payload {
+            SessionPayload::Mp4(_) => None,
+            SessionPayload::Mkv(mkv) => Some(mkv),
+        }
+    }
+
+    pub fn mode(&self) -> MediaMode {
+        match &self.payload {
+            SessionPayload::Mp4(layout) => layout.mode,
+            SessionPayload::Mkv(mkv) => {
+                if mkv.has_cues {
+                    MediaMode::VirtualHlsV3
+                } else {
+                    MediaMode::Fmp4Progressive
+                }
+            }
+        }
+    }
+
     pub fn to_dto(&self) -> SessionDto {
-        SessionDto {
-            state: self.state,
-            active: self.state != SessionState::Empty,
-            session_id: Some(self.session_id.clone()),
-            mode: Some(self.layout.mode.as_str().to_string()),
-            video_url: Some(format!("/media/{}/video.mp4", self.session_id)),
-            subs_json_url: self
-                .subtitles
-                .as_ref()
-                .map(|_| format!("/media/{}/subs.json", self.session_id)),
-            subs_vtt_url: self
-                .subtitles
-                .as_ref()
-                .map(|_| format!("/media/{}/subs.vtt", self.session_id)),
-            codec_summary: Some(self.codec_summary.clone()),
-            warnings: self.warnings.clone(),
-            error: self.error.clone(),
+        let subs_json_url = self
+            .subtitles
+            .as_ref()
+            .map(|_| format!("/media/{}/subs.json", self.session_id));
+        let subs_vtt_url = self
+            .subtitles
+            .as_ref()
+            .map(|_| format!("/media/{}/subs.vtt", self.session_id));
+
+        match &self.payload {
+            SessionPayload::Mp4(layout) => SessionDto {
+                state: self.state,
+                active: self.state != SessionState::Empty,
+                session_id: Some(self.session_id.clone()),
+                mode: Some(layout.mode.as_str().to_string()),
+                video_url: Some(format!("/media/{}/video.mp4", self.session_id)),
+                subs_json_url,
+                subs_vtt_url,
+                codec_summary: Some(self.codec_summary.clone()),
+                warnings: self.warnings.clone(),
+                error: self.error.clone(),
+                base_time_offset_ms: None,
+                duration_ms: None,
+                has_cues: None,
+                mkv_url: None,
+                hls_url: None,
+                fmp4_url: None,
+            },
+            SessionPayload::Mkv(mkv) => SessionDto {
+                state: self.state,
+                active: self.state != SessionState::Empty,
+                session_id: Some(self.session_id.clone()),
+                mode: Some(self.mode().as_str().to_string()),
+                video_url: None,
+                subs_json_url,
+                subs_vtt_url,
+                codec_summary: Some(self.codec_summary.clone()),
+                warnings: self.warnings.clone(),
+                error: self.error.clone(),
+                base_time_offset_ms: Some(0),
+                duration_ms: mkv.metadata.duration_ms,
+                has_cues: Some(mkv.has_cues),
+                mkv_url: Some(format!("/media/{}/video.mkv", self.session_id)),
+                hls_url: if mkv.has_cues {
+                    Some(format!("/media/{}/master.m3u8", self.session_id))
+                } else {
+                    None
+                },
+                fmp4_url: Some(format!("/media/{}/stream.mp4", self.session_id)),
+            },
         }
     }
 }
